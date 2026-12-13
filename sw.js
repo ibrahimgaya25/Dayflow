@@ -1,38 +1,60 @@
-/* DayFlow service worker: lets the app open with no internet connection.
-   Upload this file next to index.html. Change the version below when you
-   want every phone to drop its saved copy and fetch everything again. */
-const CACHE = 'dayflow-v1';
-const SHELL = ['./', 'index.html', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
+/* Keep each installation's offline cache separate from other sites on this origin. */
+const SCOPE = self.registration.scope;
+const CACHE_PREFIX = 'dayflow-shell:' + SCOPE + ':';
+const CACHE = CACHE_PREFIX + '1';
+const PAGE = new URL('index.html', SCOPE).href;
+const ASSETS = new Set(
+  ['manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png']
+    .map(path => new URL(path, SCOPE).href)
+);
 
 self.addEventListener('install', event => {
-  // each file is saved on its own, so one missing file does not stop the rest
   event.waitUntil(caches.open(CACHE)
-    .then(cache => Promise.all(SHELL.map(url => cache.add(url).catch(() => {}))))
+    .then(cache => cache.addAll([PAGE, ...ASSETS]))
     .then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', event => {
   event.waitUntil(caches.keys()
-    .then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k))))
+    .then(keys => Promise.all(keys
+      .filter(key => key.startsWith(CACHE_PREFIX) && key !== CACHE)
+      .map(key => caches.delete(key))))
     .then(() => self.clients.claim()));
 });
 
-self.addEventListener('fetch', event => {
-  const req = event.request;
-  if (req.method !== 'GET') return;
-  const url = new URL(req.url);
-  const isPage = req.mode === 'navigate' || (url.origin === self.location.origin && /(\/|index\.html)$/.test(url.pathname));
-
-  if (isPage) {
-    // the page itself: newest version when online, the saved copy when offline
-    event.respondWith(fetch(req)
-      .then(res => { if (res.ok) { const copy = res.clone(); caches.open(CACHE).then(c => c.put('index.html', copy)); } return res; })
-      .catch(() => caches.match('index.html').then(hit => hit || caches.match('./'))));
-    return;
+async function loadPage(request) {
+  let response;
+  try {
+    response = await fetch(request);
+  } catch (_) {
+    // A connection failure can be served by the saved page.
   }
-  // icons and fonts: the saved copy first, the network if there is none yet
-  event.respondWith(caches.match(req).then(hit => hit || fetch(req).then(res => {
-    if (res && (res.ok || res.type === 'opaque')) { const copy = res.clone(); caches.open(CACHE).then(c => c.put(req, copy)); }
-    return res;
-  })));
+  if (response && response.ok && !response.redirected &&
+      (response.headers.get('content-type') || '').includes('text/html')) {
+    try {
+      const cache = await caches.open(CACHE);
+      await cache.put(PAGE, response.clone());
+    } catch (_) {
+      // A full or unavailable cache should still allow an online visit.
+    }
+    return response;
+  }
+  if (response && response.status < 500) return response;
+  const cache = await caches.open(CACHE);
+  return (await cache.match(PAGE)) || response || Response.error();
+}
+
+self.addEventListener('fetch', event => {
+  const request = event.request;
+  if (request.method !== 'GET') return;
+  const url = new URL(request.url);
+  url.search = '';
+  url.hash = '';
+  if (request.mode === 'navigate' && (url.href === SCOPE || url.href === PAGE)) {
+    event.respondWith(loadPage(request));
+  } else if (ASSETS.has(request.url)) {
+    event.respondWith(caches.open(CACHE)
+      .then(cache => cache.match(request))
+      .then(hit => hit || fetch(request)));
+  }
 });

@@ -1024,7 +1024,8 @@ function viewPlanner(){
 function allList(){
   const q = ui.q.trim().toLowerCase();
   const rows = state.tasks.filter(t => (ui.fStatus === 'all' || (ui.fStatus === 'done') === t.done) && (ui.fCat === 'all' || t.categoryId === ui.fCat) &&
-    (!q || t.title.toLowerCase().includes(q) || t.notes.toLowerCase().includes(q)))
+    (!q || [t.title, t.notes, cat(t.categoryId).name, ...(t.subtasks || []).map(step => step.title)]
+      .some(text => text.toLowerCase().includes(q))))
     .sort((a, b) => (a.done - b.done) || a.date.localeCompare(b.date) || byTime(a, b));
   if (!state.tasks.length) return '<div class="card empty">' + big(ic.list) + '<h3>No tasks yet</h3><p>Everything you add appears here, ready to search and filter.</p><button class="btn primary" data-act="new-task">Add task</button></div>';
   if (!rows.length) return '<div class="card empty">' + big(ic.search) + '<h3>No matching tasks</h3><p>Try a different search or clear the filters.</p><button class="btn" data-act="clear-filters">Clear filters</button></div>';
