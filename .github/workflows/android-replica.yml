@@ -1,0 +1,29 @@
+name: DayFlow Android replica
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, codex/android-web-replica]
+    paths: [android/**, index.html, 'icon-*.png', .github/workflows/android-replica.yml]
+  pull_request:
+    paths: [android/**, index.html, 'icon-*.png', .github/workflows/android-replica.yml]
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - run: bash android/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dayflow-android-test
+          path: android/build/DayFlow-Android.apk
+          if-no-files-found: error
