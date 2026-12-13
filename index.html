@@ -353,7 +353,17 @@ body.onboarding #nav,body.onboarding #fab{display:none}
 .picker{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:54px;padding:8px 14px;border-radius:14px;background:var(--seg);font-weight:600;text-align:left;margin-bottom:20px}
 .picker span{overflow-wrap:anywhere}
 .picker svg{color:var(--muted)}
-.setup .seg{margin-bottom:22px}
+.setup .seg{margin-bottom:12px}
+.duration-control{display:flex;align-items:center;gap:10px;margin:0 0 16px;padding:8px 10px;border:1px solid var(--line);border-radius:16px;background:var(--soft);cursor:text}
+.duration-control:focus-within{border-color:var(--gold);box-shadow:0 0 0 2px var(--gold-soft)}
+.duration-icon{display:grid;place-items:center;width:36px;height:36px;flex:none;border-radius:11px;background:var(--sage);color:var(--sage-ink)}
+.duration-icon svg{width:19px;height:19px}
+.duration-label{flex:1;min-width:0;font-weight:700;line-height:1.2;font-size:14px}
+.duration-label small{display:block;margin-top:4px;color:var(--muted);font-size:12px;font-weight:500}
+.duration-value{display:flex;align-items:center;gap:3px;flex:none;padding-right:8px;border-radius:11px;background:var(--surface);color:var(--muted);font-size:13px;font-weight:600}
+.duration-value input{width:3.2ch;min-height:44px;padding:0 0 0 6px;border:0;border-radius:11px;background:transparent;color:var(--ink);font:700 20px var(--display);font-variant-numeric:tabular-nums;text-align:center;appearance:textfield}
+.duration-value input::-webkit-inner-spin-button,.duration-value input::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
+.duration-value input:focus-visible{outline:none}
 .done-mark{width:64px;height:64px;margin:6px auto 14px;border-radius:50%;display:grid;place-items:center;background:var(--mint);color:#143027;box-shadow:0 0 0 6px rgba(191,232,209,.16),0 0 26px rgba(143,214,178,.5)}
 .done-mark svg{width:30px;height:30px;stroke-width:2.6}
 .focus-card.done .row{flex-direction:column;align-items:stretch}
@@ -421,7 +431,8 @@ dialog.modal{margin:auto;width:calc(100% - 36px);max-width:400px;background:var(
 .field > span,.field legend{display:block;padding:0;margin-bottom:6px;font-weight:600;font-size:13.5px;color:var(--muted)}
 .field i{font-style:normal;font-weight:500;opacity:.8}
 #subNew{min-width:0}
-.field input[type=text],.field input[type=date],.field input[type=time],.field select,.field textarea{width:100%;min-height:50px;padding:10px 14px;border-radius:14px;border:1px solid var(--line);background:var(--surface);font-size:16px;-webkit-appearance:none;appearance:none}
+.field input[type=text],.field input[type=date],.field input[type=time],.field input[type=number],.field select,.field textarea{width:100%;min-height:50px;padding:10px 14px;border-radius:14px;border:1px solid var(--line);background:var(--surface);font-size:16px;-webkit-appearance:none;appearance:none}
+.field input[type=number]{min-width:0}
 .field textarea{resize:vertical;min-height:72px;line-height:1.4}
 .field input:focus,.field select:focus,.field textarea:focus{outline:2px solid var(--gold);outline-offset:0;border-color:var(--gold)}
 .field .err{display:block;margin-top:6px;font-style:normal;font-size:13.5px;font-weight:600;color:var(--danger)}
@@ -1197,7 +1208,9 @@ function viewFocus(){
   const t = ui.focusTask && state.tasks.find(x => x.id === ui.focusTask), min = ui.focusMin || state.prefs.focusMin;
   return out + '<section class="card setup"><p class="label">What are you working on?</p><button class="picker" data-act="pick-focus"><span>' + (t ? esc(t.title) : 'General focus, no task') + '</span>' + ic.down + '</button>' +
     '<p class="label">Session length</p><div class="seg" role="group" aria-label="Session length">' + DURATIONS.map(d => '<button data-act="dur" data-n="' + d + '" aria-pressed="' + (d === min) + '">' + d + ' min</button>').join('') + '</div>' +
-    '<label class="field"><span>Duration in minutes</span><input id="focusMinutes" type="number" inputmode="numeric" min="1" max="' + MAX_FOCUS_MIN + '" step="1" required value="' + min + '"></label>' +
+    '<label class="duration-control"><span class="duration-icon">' + ic.timer + '</span>' +
+    '<span class="duration-label"><span id="focusMinutesLabel">Custom duration</span><small id="focusMinutesRange">1–' + MAX_FOCUS_MIN + ' minutes</small></span>' +
+    '<span class="duration-value"><input id="focusMinutes" aria-labelledby="focusMinutesLabel" aria-describedby="focusMinutesRange" type="number" inputmode="numeric" min="1" max="' + MAX_FOCUS_MIN + '" step="1" required value="' + min + '"><span aria-hidden="true">min</span></span></label>' +
     '<button class="btn primary block" data-act="t-start">Start focus session</button></section>' +
     '<p class="note" style="text-align:center;padding:0 12px">' + (function(){ const a = []; if ('wakeLock' in navigator) a.push('the screen stays awake'); if (state.prefs.chime) a.push('a chime plays when the session ends'); return a.length ? 'While DayFlow is open, ' + a.join(' and ') + '. ' : ''; })() + 'If you leave the app, the timer still keeps the right time.</p>';
 }
