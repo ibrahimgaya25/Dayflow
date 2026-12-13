@@ -1,7 +1,7 @@
 /* Keep each installation's offline cache separate from other sites on this origin. */
 const SCOPE = self.registration.scope;
 const CACHE_PREFIX = 'dayflow-shell:' + SCOPE + ':';
-const CACHE = CACHE_PREFIX + '1';
+const CACHE = CACHE_PREFIX + '2';
 const PAGE = new URL('index.html', SCOPE).href;
 const ASSETS = new Set(
   ['manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png']
@@ -57,4 +57,24 @@ self.addEventListener('fetch', event => {
       .then(cache => cache.match(request))
       .then(hit => hit || fetch(request)));
   }
+});
+
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  const view = event.notification.data?.view === 'focus' ? 'focus' : 'today';
+  const target = new URL('#' + view, SCOPE).href;
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({type:'window', includeUncontrolled:true});
+    const existing = windows.find(client => {
+      const page = new URL(client.url);
+      page.hash = '';
+      page.search = '';
+      return page.href === SCOPE || page.href === PAGE;
+    });
+    if (existing){
+      const tab = await existing.navigate(target).catch(() => null);
+      if (tab) return tab.focus();
+    }
+    await self.clients.openWindow(target);
+  })());
 });

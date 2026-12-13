@@ -572,6 +572,8 @@ const REPEATS = {none:'Does not repeat', daily:'Every day', weekdays:'Weekdays (
 const REPEAT_SHORT = {daily:'Daily', weekdays:'Weekdays', weekly:'Weekly'};
 const PR_LABEL = {high:'High', medium:'Medium', low:'Low'};
 const DURATIONS = [15, 25, 45];
+const MAX_FOCUS_MIN = 240;
+const validFocusLength = value => Number.isInteger(value) && value >= 1 && value <= MAX_FOCUS_MIN;
 const BREAK_MIN = 5;
 const TIPS = [
   'Focus on completing your most important task first.',
@@ -634,7 +636,7 @@ function validateData(o){
   }
   const p = o.prefs && typeof o.prefs === 'object' ? o.prefs : {};
   d.prefs = {name:typeof p.name === 'string' ? p.name.slice(0, 30) : '', interests:Array.isArray(p.interests) ? p.interests.filter(x => INTERESTS.includes(x)) : [],
-    theme:p.tv === 2 && ['system', 'light', 'dark'].includes(p.theme) ? p.theme : 'light', tv:2, focusMin:DURATIONS.includes(p.focusMin) ? p.focusMin : 25, onboarded:p.onboarded !== false, ownTipsOnly:!!p.ownTipsOnly, chime:p.chime !== false, swiped:!!p.swiped};
+    theme:p.tv === 2 && ['system', 'light', 'dark'].includes(p.theme) ? p.theme : 'light', tv:2, focusMin:validFocusLength(p.focusMin) ? p.focusMin : 25, onboarded:p.onboarded !== false, ownTipsOnly:!!p.ownTipsOnly, chime:p.chime !== false, swiped:!!p.swiped};
   /* tips the person wrote themselves; older exports have none */
   d.tips = [];
   if (o.tips != null){
@@ -846,6 +848,70 @@ if (hosted){
 }
 function route(){ let h = ''; try { h = location.hash.slice(1); } catch (e) {} return VIEWS.includes(h) ? h : 'today'; }
 function go(v){ try { if (location.hash !== '#' + v) { location.hash = v; return; } } catch (e) {} render(); }
+
+/* Notification permission and delivery history belong to this browser, not to a backup. */
+const ALERTS = 'dayflow.alerts.enabled', REMINDED = 'dayflow.alerts.delivered';
+let reminderTimer = 0;
+const supportsAlerts = () => hosted && 'Notification' in window && 'serviceWorker' in navigator &&
+  (!isIOS || standalone());
+const alertsEnabled = () => supportsAlerts() && Notification.permission === 'granted' && lsGet(ALERTS) === true;
+async function showAlert(title, body, view, tag){
+  try {
+    const registration = await navigator.serviceWorker.getRegistration(location.href);
+    if (!registration || !registration.active || !alertsEnabled()) return false;
+    const icon = new URL('icon-192.png', registration.scope).href;
+    await registration.showNotification(title, {body, tag, icon, data:{view}});
+    return true;
+  } catch (_) { return false; }
+}
+function checkTaskReminders(now = new Date()){
+  if (!alertsEnabled()) return;
+  const day = ymd(now), previous = lsGet(REMINDED);
+  const delivered = new Set(previous?.day === day && Array.isArray(previous.keys) ? previous.keys : []);
+  const due = state.tasks.filter(task => {
+    if (task.done || !task.time || task.date !== day) return false;
+    const scheduled = parseYmd(task.date), [hour, minute] = task.time.split(':').map(Number);
+    scheduled.setHours(hour, minute);
+    const age = now - scheduled;
+    return age >= 0 && age < 60000 && !delivered.has(JSON.stringify([task.id, task.time]));
+  });
+  if (!due.length) return;
+  for (const task of due) delivered.add(JSON.stringify([task.id, task.time]));
+  lsSet(REMINDED, {day, keys:[...delivered]});
+  const title = due.length === 1 ? 'Scheduled task due' : due.length + ' scheduled tasks due';
+  showAlert(title, 'Open DayFlow to see your plan.', 'today', 'dayflow-tasks');
+}
+function updateReminderTimer(){
+  clearInterval(reminderTimer);
+  if (alertsEnabled()){
+    reminderTimer = setInterval(checkTaskReminders, 10000);
+    checkTaskReminders();
+  }
+}
+async function toggleAlerts(){
+  if (alertsEnabled()){
+    lsDel(ALERTS);
+  } else if (supportsAlerts()){
+    try {
+      if (Notification.permission === 'granted' || await Notification.requestPermission() === 'granted'){
+        if (!lsSet(ALERTS, true)) toast('Could not save the notification setting.');
+        else if (!await showAlert('DayFlow notifications are on', 'You’ll get alerts for timed tasks and focus sessions.', 'today', 'dayflow-test'))
+          toast('Notifications are enabled. Reload DayFlow if alerts do not appear.');
+      }
+    } catch (_) { toast('This browser could not enable notifications.'); }
+  }
+  updateReminderTimer();
+  if ($('#setNotifications')) openSettings(true);
+}
+function notificationSettings(){
+  let status = 'Get alerts for timed tasks and focus or break completion. Keep DayFlow open. Your browser may delay alerts in the background.';
+  let action = '';
+  if (isIOS && hosted && !standalone()) status = 'Add DayFlow to your Home Screen, then open it there to enable notifications.';
+  else if (!supportsAlerts()) status = 'Notifications are unavailable in this browser.';
+  else if (Notification.permission === 'denied') status = 'Notifications are blocked. Allow them in your browser’s site settings.';
+  else action = '<button class="btn block" data-act="toggle-alerts">' + (alertsEnabled() ? 'Turn notifications off' : 'Enable notifications') + '</button>';
+  return '<div class="set-group" id="setNotifications"><h3>Notifications</h3><p class="note">' + status + '</p>' + action + '</div>';
+}
 
 const root = document.documentElement, hostTheme = root.getAttribute('data-theme');
 function applyTheme(){
@@ -1084,7 +1150,11 @@ function resetTimer(){
 }
 function finishTimer(){
   keepAwake(false);
-  if (Date.now() - timer.endAt < 4000){ chime(); buzz([120, 80, 160]); }   /* only if it ended just now, not while the app was away */
+  if (Date.now() - timer.endAt < 4000){ chime(); buzz([120, 80, 160]); }
+  if (alertsEnabled() && Date.now() - timer.endAt < 60000){
+    const title = timer.kind === 'focus' ? 'Focus session complete' : 'Break over';
+    showAlert(title, 'Open DayFlow when you’re ready.', 'focus', 'dayflow-focus-' + timer.startedAt);
+  }
   if (timer.kind === 'focus') recordSession(true, timer.plannedSec, timer.endAt);
   timer.status = 'done'; saveTimer();
   if (route() !== 'focus') toast(timer.kind === 'focus' ? 'Focus session complete' : 'Break over');
@@ -1127,6 +1197,7 @@ function viewFocus(){
   const t = ui.focusTask && state.tasks.find(x => x.id === ui.focusTask), min = ui.focusMin || state.prefs.focusMin;
   return out + '<section class="card setup"><p class="label">What are you working on?</p><button class="picker" data-act="pick-focus"><span>' + (t ? esc(t.title) : 'General focus, no task') + '</span>' + ic.down + '</button>' +
     '<p class="label">Session length</p><div class="seg" role="group" aria-label="Session length">' + DURATIONS.map(d => '<button data-act="dur" data-n="' + d + '" aria-pressed="' + (d === min) + '">' + d + ' min</button>').join('') + '</div>' +
+    '<label class="field"><span>Duration in minutes</span><input id="focusMinutes" type="number" inputmode="numeric" min="1" max="' + MAX_FOCUS_MIN + '" step="1" required value="' + min + '"></label>' +
     '<button class="btn primary block" data-act="t-start">Start focus session</button></section>' +
     '<p class="note" style="text-align:center;padding:0 12px">' + (function(){ const a = []; if ('wakeLock' in navigator) a.push('the screen stays awake'); if (state.prefs.chime) a.push('a chime plays when the session ends'); return a.length ? 'While DayFlow is open, ' + a.join(' and ') + '. ' : ''; })() + 'If you leave the app, the timer still keeps the right time.</p>';
 }
@@ -1291,8 +1362,9 @@ function openSettings(keep){
   sheet.innerHTML = '<div class="sheet-head"><h2>Settings</h2><button class="icon-btn" data-act="close-sheet" aria-label="Close">' + ic.close + '</button></div>' +
     '<div class="set-group"><label class="field" style="margin:0"><span>Display name</span><input id="setName" type="text" maxlength="30" autocomplete="given-name" placeholder="Your first name" value="' + esc(p.name) + '"></label></div>' +
     '<div class="set-group"><h3>Appearance</h3>' + seg('set-theme', [['system', 'Match device'], ['light', 'Light'], ['dark', 'Dark']], p.theme) + '</div>' +
-    '<div class="set-group"><h3>Default focus length</h3>' + seg('set-focus', DURATIONS.map(d => [d, d + ' min']), p.focusMin) + '</div>' +
+    '<div class="set-group"><h3><label for="defaultFocusMinutes">Default focus length (minutes)</label></h3><div class="field"><div class="inline"><input id="defaultFocusMinutes" type="number" inputmode="numeric" min="1" max="' + MAX_FOCUS_MIN + '" step="1" required value="' + p.focusMin + '"><button class="btn" data-act="set-focus">Save</button></div></div></div>' +
     '<div class="set-group"><h3>Chime when a session ends</h3>' + seg('set-chime', [['on', 'On'], ['off', 'Off']], p.chime ? 'on' : 'off') + '</div>' +
+    notificationSettings() +
     (hosted && !standalone() ? '<div class="set-group"><h3>Install DayFlow</h3>' + (installEvt ? '<button class="btn primary block" data-act="install">Add to home screen</button>' : '<p class="note" style="margin:0">' + (isIOS ? 'In Safari, tap the Share button, then “Add to Home Screen”.' : 'Open your browser’s menu and choose “Install app” or “Add to Home screen”.') + '</p>') + '<p class="note">DayFlow then opens full screen from its own icon and works offline.</p></div>' : '') +
     '<div class="set-group"><h3>Tips on Today</h3>' + seg('set-tips', [['all', 'DayFlow’s and mine'], ['mine', 'Only mine']], p.ownTipsOnly ? 'mine' : 'all') + '</div>' +
     '<div class="set-group"><h3>Categories</h3><div class="card">' + state.categories.map(c => { const n = state.tasks.filter(t => t.categoryId === c.id).length;
@@ -1465,7 +1537,11 @@ document.addEventListener('click', async e => {
     case 'pick-focus': openFocusPicker(); break;
     case 'choose-focus': ui.focusTask = id || null; closeSheet(); render(); break;
     case 'dur': ui.focusMin = Number(el.dataset.n); render(); break;
-    case 't-start': startTimer('focus', ui.focusTask, ui.focusMin || state.prefs.focusMin); break;
+    case 't-start': {
+      const input = $('#focusMinutes');
+      if (input.reportValidity()) startTimer('focus', ui.focusTask, input.valueAsNumber);
+      break;
+    }
     case 't-pause': pauseTimer(); break;
     case 't-resume': resumeTimer(); break;
     case 't-reset': resetTimer(); break;
@@ -1481,7 +1557,14 @@ document.addEventListener('click', async e => {
       else { const i = L.indexOf(x); if (i >= 0) L.splice(i, 1); else L.push(x); ui.ob.interests = L.filter(v => v !== 'Everything'); }
       render(); break; }
     case 'set-theme': state.prefs.theme = el.dataset.v; save(); applyTheme(); openSettings(true); break;
-    case 'set-focus': state.prefs.focusMin = Number(el.dataset.v); ui.focusMin = null; save(); openSettings(true); render(); break;
+    case 'set-focus': {
+      const input = $('#defaultFocusMinutes');
+      if (!input.reportValidity()) break;
+      state.prefs.focusMin = input.valueAsNumber;
+      ui.focusMin = null; save(); openSettings(true); render(); toast('Default focus length saved');
+      break;
+    }
+    case 'toggle-alerts': await toggleAlerts(); break;
     case 'swatch': ui.newCatColor = el.dataset.c; { const keepName = $('#newCat').value; openSettings(true); $('#newCat').value = keepName; } break;
     case 'add-cat': { const inp = $('#newCat'), name = inp.value.trim().slice(0, 30);
       if (!name){ inp.focus(); toast('Type a category name first'); break; }
@@ -1504,6 +1587,10 @@ document.addEventListener('submit', e => { if (e.target.id === 'taskForm'){ e.pr
 document.addEventListener('input', e => {
   const t = e.target;
   if (t.id === 'q'){ ui.q = t.value; $('#allList').innerHTML = allList(); }
+  else if (t.id === 'focusMinutes'){
+    ui.focusMin = validFocusLength(t.valueAsNumber) ? t.valueAsNumber : null;
+    document.querySelectorAll('[data-act=dur]').forEach(b => b.setAttribute('aria-pressed', Number(b.dataset.n) === ui.focusMin));
+  }
   else if (t.id === 'obName') ui.ob.name = t.value;
   else if (t.name === 'title' && t.value.trim()){ $('#titleErr').hidden = true; $('#titleField').classList.remove('bad'); }
   else if (t.name === 'date' && t.form) t.form.querySelectorAll('[data-act=set-date]').forEach(b => b.setAttribute('aria-pressed', b.dataset.d === t.value));
@@ -1566,6 +1653,9 @@ window.addEventListener('pagehide', () => { if (cloud.dirty) flush(); });
 /* ================= start ================= */
 render();
 if (timer && timer.status === 'running'){ ensureTick(); tick(); }
+updateReminderTimer();
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkTaskReminders(); });
+window.addEventListener('storage', event => { if (event.key === ALERTS || event.key === null) updateReminderTimer(); });
 initCloud();
 })();
 </script>
