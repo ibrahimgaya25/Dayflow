@@ -63,6 +63,14 @@ public final class DayFlowActivity extends Activity {
                 return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
             }
         });
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onConsoleMessage(ConsoleMessage message) {
+                if (message.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                    android.util.Log.w("DayFlow", "Web screen error at line " + message.lineNumber());
+                }
+                return true;
+            }
+        });
         web.addJavascriptInterface(new Bridge(), "AndroidDayFlow");
         if (saved == null || web.restoreState(saved) == null) web.loadUrl(BASE + "#" + view(getIntent()));
     }
