@@ -1,0 +1,5 @@
+project_id = "dayflow"
+
+[functions.dayflow-reminders]
+# The sync route authenticates with a device token. The cron route has its own secret.
+verify_jwt = false

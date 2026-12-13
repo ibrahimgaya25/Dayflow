@@ -684,6 +684,7 @@ function save(){
   checkBadges();
   state.rev = Date.now();
   lsSet(LS, state);
+  queuePushSync();
   if (cloud.ref && !cloud.blocked){ cloud.dirty = true; cloud.tries = 0; clearTimeout(cloud.t); cloud.t = setTimeout(flush, 900); }
 }
 async function flush(){
@@ -866,6 +867,109 @@ let reminderTimer = 0;
 const supportsAlerts = () => hosted && 'Notification' in window && 'serviceWorker' in navigator &&
   (!isIOS || standalone());
 const alertsEnabled = () => supportsAlerts() && Notification.permission === 'granted' && lsGet(ALERTS) === true;
+const PUSH_URL = 'https://sbcksexbtqkvhrrmggym.supabase.co/functions/v1/dayflow-reminders';
+const PUSH_DEVICE = 'dayflow.push.device', PUSH_MODE = 'dayflow.push.mode';
+const supportsPush = () => supportsAlerts() && isIOS && 'PushManager' in window;
+let pushRegistration, pushKey, pushBusy = false, pushPending = false, pushSynced = false;
+let pushTimer = 0, pushSignature = '', pushConfigLoading = false;
+async function preparePush(){
+  if (!supportsPush() || pushKey || pushConfigLoading) return;
+  pushConfigLoading = true;
+  try {
+    const result = await fetch(PUSH_URL + '/config', {signal:AbortSignal.timeout(8000)});
+    if (!result.ok) return;
+    const {publicKey} = await result.json();
+    pushRegistration = await navigator.serviceWorker.getRegistration(location.href);
+    if (!pushRegistration?.active || !/^[A-Za-z0-9_-]{87}$/.test(publicKey)) return;
+    pushKey = Uint8Array.from(atob(publicKey.replace(/-/g, '+').replace(/_/g, '/') + '='), c => c.charCodeAt(0));
+  } catch (_) {} finally {
+    pushConfigLoading = false;
+    if ($('#setPushReminders')) openSettings(true);
+  }
+}
+function scheduledTaskTimes(now = Date.now()){
+  const due = new Set();
+  for (const task of state.tasks){
+    if (task.done || !task.time) continue;
+    const time = parseYmd(task.date);
+    time.setHours(...task.time.split(':').map(Number));
+    const timestamp = time.getTime();
+    if (timestamp > now - 600000 && timestamp <= now + 366 * 86400000) due.add(time.toISOString());
+  }
+  return [...due].sort().slice(0, 500);
+}
+function queuePushSync(){
+  if (!supportsPush() || !lsGet(PUSH_MODE)) return;
+  pushSynced = false;
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(syncPushReminders, 0);
+}
+async function syncPushReminders(){
+  if (pushBusy){ pushPending = true; return; }
+  const mode = lsGet(PUSH_MODE), token = lsGet(PUSH_DEVICE);
+  if (!supportsPush() || !mode || !token) return;
+  pushBusy = true;
+  try {
+    const registration = pushRegistration || await navigator.serviceWorker.getRegistration(location.href);
+    const subscription = await registration?.pushManager.getSubscription();
+    const body = mode === 'on' && Notification.permission === 'granted' && subscription
+      ? {enabled:true, subscription:subscription.toJSON(), due:scheduledTaskTimes()} : {enabled:false};
+    const payload = JSON.stringify(body);
+    if (payload !== pushSignature){
+      const response = await fetch(PUSH_URL + '/sync', {
+        method:'POST', headers:{'Content-Type':'application/json', Authorization:'Bearer ' + token},
+        body:payload, signal:AbortSignal.timeout(12000)
+      });
+      if (!response.ok) throw new Error('Schedule sync failed');
+      pushSignature = payload;
+    }
+    pushSynced = body.enabled;
+    if (!body.enabled) lsDel(PUSH_MODE);
+  } catch (_) {
+    pushSynced = false;
+    pushSignature = '';
+    clearTimeout(pushTimer);
+    pushTimer = setTimeout(syncPushReminders, 15000);
+  } finally {
+    pushBusy = false;
+    if ($('#setPushReminders')) openSettings(true);
+    if (pushPending){ pushPending = false; queuePushSync(); }
+  }
+}
+async function togglePushReminders(){
+  const control = $('#setPushReminders button');
+  if (control?.disabled) return;
+  if (control) control.disabled = true;
+  try {
+    if (lsGet(PUSH_MODE) === 'on'){
+      if (!lsSet(PUSH_MODE, 'off')) throw new Error();
+      const subscription = await (pushRegistration || await navigator.serviceWorker.getRegistration(location.href))?.pushManager.getSubscription();
+      await subscription?.unsubscribe().catch(() => {});
+    } else if (pushKey && pushRegistration){
+      const token = lsGet(PUSH_DEVICE) || Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('');
+      if (!lsSet(PUSH_DEVICE, token)) throw new Error();
+      if (Notification.permission === 'denied') throw new Error();
+      await pushRegistration.pushManager.subscribe({userVisibleOnly:true, applicationServerKey:pushKey});
+      if (!lsSet(PUSH_MODE, 'on')) throw new Error();
+    } else {
+      await preparePush();
+      return;
+    }
+    pushSignature = '';
+    pushSynced = false;
+    await syncPushReminders();
+  } catch (_) { toast('Could not change closed-app reminders. Check your notification permission and try again.'); }
+  finally { if (control) control.disabled = false; }
+}
+function pushSettings(){
+  if (!supportsPush()) return '';
+  const mode = lsGet(PUSH_MODE);
+  const label = mode === 'on' ? 'Turn off closed-app reminders' : mode === 'off' ? 'Retry turning off reminders' : pushKey ? 'Enable closed-app reminders' : 'Check availability';
+  const status = mode === 'on' ? (pushSynced ? 'Reminders are up to date.' : 'Waiting to sync. Keep DayFlow open and connected.') :
+    mode === 'off' ? 'Waiting to remove saved reminders.' : 'Get task reminders even when DayFlow is closed.';
+  return '<div id="setPushReminders"><p class="note">' + status + ' DayFlow sends reminder times and your push subscription. Task titles and notes stay on this device.</p>' +
+    '<button class="btn block" data-act="toggle-push">' + label + '</button></div>';
+}
 async function showAlert(title, body, view, tag){
   try {
     const registration = await navigator.serviceWorker.getRegistration(location.href);
@@ -877,6 +981,7 @@ async function showAlert(title, body, view, tag){
 }
 function checkTaskReminders(now = new Date()){
   if (!alertsEnabled()) return;
+  if (supportsPush() && lsGet(PUSH_MODE) === 'on' && pushSynced) return;
   const day = ymd(now), previous = lsGet(REMINDED);
   const delivered = new Set(previous?.day === day && Array.isArray(previous.keys) ? previous.keys : []);
   const due = state.tasks.filter(task => {
@@ -915,13 +1020,13 @@ async function toggleAlerts(){
   if ($('#setNotifications')) openSettings(true);
 }
 function notificationSettings(){
-  let status = 'Get alerts for timed tasks and focus or break completion. Keep DayFlow open. Your browser may delay alerts in the background.';
+  let status = 'Get focus and break alerts while DayFlow is open. Timed tasks can also alert while open if closed-app reminders are off.';
   let action = '';
   if (isIOS && hosted && !standalone()) status = 'Add DayFlow to your Home Screen, then open it there to enable notifications.';
   else if (!supportsAlerts()) status = 'Notifications are unavailable in this browser.';
   else if (Notification.permission === 'denied') status = 'Notifications are blocked. Allow them in your browser’s site settings.';
   else action = '<button class="btn block" data-act="toggle-alerts">' + (alertsEnabled() ? 'Turn notifications off' : 'Enable notifications') + '</button>';
-  return '<div class="set-group" id="setNotifications"><h3>Notifications</h3><p class="note">' + status + '</p>' + action + '</div>';
+  return '<div class="set-group" id="setNotifications"><h3>Notifications</h3><p class="note">' + status + '</p>' + action + pushSettings() + '</div>';
 }
 
 const root = document.documentElement, hostTheme = root.getAttribute('data-theme');
@@ -1578,6 +1683,7 @@ document.addEventListener('click', async e => {
       break;
     }
     case 'toggle-alerts': await toggleAlerts(); break;
+    case 'toggle-push': await togglePushReminders(); break;
     case 'swatch': ui.newCatColor = el.dataset.c; { const keepName = $('#newCat').value; openSettings(true); $('#newCat').value = keepName; } break;
     case 'add-cat': { const inp = $('#newCat'), name = inp.value.trim().slice(0, 30);
       if (!name){ inp.focus(); toast('Type a category name first'); break; }
@@ -1670,6 +1776,9 @@ updateReminderTimer();
 document.addEventListener('visibilitychange', () => { if (!document.hidden) checkTaskReminders(); });
 window.addEventListener('storage', event => { if (event.key === ALERTS || event.key === null) updateReminderTimer(); });
 initCloud();
+window.addEventListener('load', async () => { await preparePush(); queuePushSync(); });
+window.addEventListener('online', () => { preparePush(); queuePushSync(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) queuePushSync(); });
 })();
 </script>
 </body>
