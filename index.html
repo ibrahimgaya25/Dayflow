@@ -586,6 +586,9 @@ const DURATIONS = [15, 25, 45];
 const MAX_FOCUS_MIN = 240;
 const validFocusLength = value => Number.isInteger(value) && value >= 1 && value <= MAX_FOCUS_MIN;
 const BREAK_MIN = 5;
+const REMINDER_OPTIONS = {0:'At start', 5:'5 minutes before', 15:'15 minutes before', off:'Off'};
+const validTime = value => typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+const reminderChoice = value => Object.hasOwn(REMINDER_OPTIONS, value) ? String(value) : '0';
 const TIPS = [
   'Focus on completing your most important task first.',
   'Give every task a day. Tasks without one tend to drift.',
@@ -600,7 +603,7 @@ const FOCUS_LINES = ['One task at a time.', 'Stay with it. The rest can wait.', 
 
 function defaults(){
   return {app:'dayflow', v:1, rev:0,
-    prefs:{name:'', interests:[], theme:'light', tv:2, focusMin:25, onboarded:false, ownTipsOnly:false, chime:true, swiped:false},
+    prefs:{name:'', interests:[], theme:'light', tv:2, focusMin:25, breakMin:BREAK_MIN, top3:[], morningTime:null, onboarded:false, ownTipsOnly:false, chime:true, swiped:false},
     categories: DEFAULT_CATS.map(c => Object.assign({}, c)), tasks:[], sessions:[], tips:[], badges:{}};
 }
 
@@ -632,6 +635,7 @@ function validateData(o){
     const now = new Date().toISOString();
     d.tasks.push({id:t.id, title:t.title.trim().slice(0, 120), notes:typeof t.notes === 'string' ? t.notes.slice(0, 600) : '',
       categoryId: ids.has(t.categoryId) ? t.categoryId : fallback, priority:t.priority, date:t.date, time:t.time || null,
+      reminder:reminderChoice(t.reminder),
       done:!!t.done, createdAt:typeof t.createdAt === 'string' ? t.createdAt : now, updatedAt:typeof t.updatedAt === 'string' ? t.updatedAt : now,
       completedAt: t.done ? (typeof t.completedAt === 'string' ? t.completedAt : now) : null,
       repeat: t.repeat in REPEAT_SHORT ? t.repeat : 'none', spawnedId: typeof t.spawnedId === 'string' ? t.spawnedId : null,
@@ -648,6 +652,9 @@ function validateData(o){
   const p = o.prefs && typeof o.prefs === 'object' ? o.prefs : {};
   d.prefs = {name:typeof p.name === 'string' ? p.name.slice(0, 30) : '', interests:Array.isArray(p.interests) ? p.interests.filter(x => INTERESTS.includes(x)) : [],
     theme:p.tv === 2 && ['system', 'light', 'dark'].includes(p.theme) ? p.theme : 'light', tv:2, focusMin:validFocusLength(p.focusMin) ? p.focusMin : 25, onboarded:p.onboarded !== false, ownTipsOnly:!!p.ownTipsOnly, chime:p.chime !== false, swiped:!!p.swiped};
+  d.prefs.breakMin = validFocusLength(p.breakMin) ? p.breakMin : BREAK_MIN;
+  d.prefs.top3 = [...new Set(Array.isArray(p.top3) ? p.top3.filter(id => seen.has(id)) : [])].slice(0, 3);
+  d.prefs.morningTime = validTime(p.morningTime) ? p.morningTime : null;
   /* tips the person wrote themselves; older exports have none */
   d.tips = [];
   if (o.tips != null){
@@ -735,8 +742,11 @@ const byTime = (a, b) => (a.time || '99:99').localeCompare(b.time || '99:99') ||
 const tasksOn = d => state.tasks.filter(t => t.date === d);
 function topPriorities(){
   const td = today();
-  return state.tasks.filter(t => !t.done && t.date <= td)
-    .sort((a, b) => PR[a.priority] - PR[b.priority] || a.date.localeCompare(b.date) || byTime(a, b)).slice(0, 3);
+  const pending = state.tasks.filter(t => !t.done);
+  const pinned = state.prefs.top3.map(id => pending.find(t => t.id === id)).filter(Boolean);
+  const suggested = pending.filter(t => t.date <= td && !state.prefs.top3.includes(t.id))
+    .sort((a, b) => PR[a.priority] - PR[b.priority] || a.date.localeCompare(b.date) || byTime(a, b));
+  return pinned.concat(suggested).slice(0, 3);
 }
 function dayProgress(d){
   const all = tasksOn(d), done = all.filter(t => t.done).length;
@@ -869,6 +879,7 @@ const supportsAlerts = () => hosted && 'Notification' in window && 'serviceWorke
 const alertsEnabled = () => supportsAlerts() && Notification.permission === 'granted' && lsGet(ALERTS) === true;
 const PUSH_URL = 'https://sbcksexbtqkvhrrmggym.supabase.co/functions/v1/dayflow-reminders';
 const PUSH_DEVICE = 'dayflow.push.device', PUSH_MODE = 'dayflow.push.mode';
+const PUSH_LAST_SYNC = 'dayflow.push.lastSync';
 const supportsPush = () => supportsAlerts() && isIOS && 'PushManager' in window;
 let pushRegistration, pushKey, pushBusy = false, pushPending = false, pushSynced = false;
 let pushTimer = 0, pushSignature = '', pushConfigLoading = false;
@@ -884,19 +895,39 @@ async function preparePush(){
     pushKey = Uint8Array.from(atob(publicKey.replace(/-/g, '+').replace(/_/g, '/') + '='), c => c.charCodeAt(0));
   } catch (_) {} finally {
     pushConfigLoading = false;
-    if ($('#setPushReminders')) openSettings(true);
+    refreshPushStatus();
   }
+}
+function taskReminderTime(task){
+  const choice = reminderChoice(task.reminder);
+  if (task.done || !validTime(task.time) || choice === 'off') return NaN;
+  const time = parseYmd(task.date);
+  time.setHours(...task.time.split(':').map(Number), 0, 0);
+  return time.getTime() - Number(choice) * 60000;
 }
 function scheduledTaskTimes(now = Date.now()){
   const due = new Set();
   for (const task of state.tasks){
-    if (task.done || !task.time) continue;
-    const time = parseYmd(task.date);
-    time.setHours(...task.time.split(':').map(Number));
-    const timestamp = time.getTime();
-    if (timestamp > now - 600000 && timestamp <= now + 366 * 86400000) due.add(time.toISOString());
+    const timestamp = taskReminderTime(task);
+    if (timestamp > now - 600000 && timestamp <= now + 366 * 86400000) due.add(new Date(timestamp).toISOString());
   }
   return [...due].sort().slice(0, 500);
+}
+function scheduledMorningSummaries(now = new Date()){
+  const time = state.prefs.morningTime;
+  if (!validTime(time)) return [];
+  const counts = new Map();
+  for (const task of state.tasks){
+    if (!task.done) counts.set(task.date, (counts.get(task.date) || 0) + 1);
+  }
+  const [hour, minute] = time.split(':').map(Number);
+  const day = ymd(now), result = [];
+  for (let i = 0; i < 31; i++){
+    const date = addDays(day, i), due = parseYmd(date);
+    due.setHours(hour, minute);
+    if (+due >= +now - 600000) result.push({due:due.toISOString(), count:Math.min(counts.get(date) || 0, 10000)});
+  }
+  return result;
 }
 function queuePushSync(){
   if (!supportsPush() || !lsGet(PUSH_MODE)) return;
@@ -913,7 +944,7 @@ async function syncPushReminders(){
     const registration = pushRegistration || await navigator.serviceWorker.getRegistration(location.href);
     const subscription = await registration?.pushManager.getSubscription();
     const body = mode === 'on' && Notification.permission === 'granted' && subscription
-      ? {enabled:true, subscription:subscription.toJSON(), due:scheduledTaskTimes()} : {enabled:false};
+      ? {enabled:true, subscription:subscription.toJSON(), due:scheduledTaskTimes(), summary:scheduledMorningSummaries()} : {enabled:false};
     const payload = JSON.stringify(body);
     if (payload !== pushSignature){
       const response = await fetch(PUSH_URL + '/sync', {
@@ -922,9 +953,10 @@ async function syncPushReminders(){
       });
       if (!response.ok) throw new Error('Schedule sync failed');
       pushSignature = payload;
+      if (body.enabled) lsSet(PUSH_LAST_SYNC, Date.now());
     }
     pushSynced = body.enabled;
-    if (!body.enabled) lsDel(PUSH_MODE);
+    if (!body.enabled){ lsDel(PUSH_MODE); lsDel(PUSH_LAST_SYNC); }
   } catch (_) {
     pushSynced = false;
     pushSignature = '';
@@ -932,7 +964,7 @@ async function syncPushReminders(){
     pushTimer = setTimeout(syncPushReminders, 15000);
   } finally {
     pushBusy = false;
-    if ($('#setPushReminders')) openSettings(true);
+    refreshPushStatus();
     if (pushPending){ pushPending = false; queuePushSync(); }
   }
 }
@@ -965,10 +997,51 @@ function pushSettings(){
   if (!supportsPush()) return '';
   const mode = lsGet(PUSH_MODE);
   const label = mode === 'on' ? 'Turn off closed-app reminders' : mode === 'off' ? 'Retry turning off reminders' : pushKey ? 'Enable closed-app reminders' : 'Check availability';
-  const status = mode === 'on' ? (pushSynced ? 'Reminders are up to date.' : 'Waiting to sync. Keep DayFlow open and connected.') :
+  const last = lsGet(PUSH_LAST_SYNC);
+  const status = mode === 'on' ? (pushSynced ? 'Reminders are up to date.' : 'Waiting to sync. Keep DayFlow open and connected.') +
+    (Number.isFinite(last) ? ' Last synced ' + new Date(last).toLocaleString() + '.' : '') :
     mode === 'off' ? 'Waiting to remove saved reminders.' : 'Get task reminders even when DayFlow is closed.';
-  return '<div id="setPushReminders"><p class="note">' + status + ' DayFlow sends reminder times and your push subscription. Task titles and notes stay on this device.</p>' +
-    '<button class="btn block" data-act="toggle-push">' + label + '</button></div>';
+  return '<div id="setPushReminders"><p class="note" id="pushStatus" role="status">' + esc(status) + '</p>' +
+    '<p class="note">DayFlow sends reminder times, summary counts and your push subscription. Task titles and notes stay on this device.</p>' +
+    '<button class="btn block" data-act="toggle-push">' + label + '</button>' +
+    (mode === 'on' ? '<button class="btn block" data-act="test-push"' + (pushSynced ? '' : ' disabled') + '>Send test reminder</button><p class="note" id="testPushStatus" role="status"></p>' +
+      '<form id="morningForm"><label class="field"><span>Morning summary time</span><input name="morningTime" type="time" value="' + esc(state.prefs.morningTime) + '"></label>' +
+      '<div class="sheet-actions"><button class="btn" type="submit">Save summary time</button><button class="btn" type="button" data-act="morning-off">Turn off summary</button></div></form>' : '') + '</div>';
+}
+function refreshPushStatus(){
+  const current = $('#setPushReminders');
+  if (!current) return;
+  const template = document.createElement('template');
+  template.innerHTML = pushSettings();
+  const next = template.content.firstElementChild;
+  if (!next || !!current.querySelector('form') !== !!next.querySelector('form')){
+    openSettings(true);
+    return;
+  }
+  current.querySelector('#pushStatus').textContent = next.querySelector('#pushStatus').textContent;
+  const toggle = current.querySelector('[data-act=toggle-push]');
+  toggle.textContent = next.querySelector('[data-act=toggle-push]').textContent;
+  const test = current.querySelector('[data-act=test-push]');
+  if (test) test.disabled = !pushSynced;
+}
+async function sendTestReminder(button){
+  const token = lsGet(PUSH_DEVICE);
+  if (!token || !pushSynced || lsGet(PUSH_MODE) !== 'on' || button.disabled) return;
+  button.disabled = true;
+  const status = $('#testPushStatus');
+  if (status) status.textContent = 'Queueing test reminder…';
+  try {
+    const response = await fetch(PUSH_URL + '/test', {
+      method:'POST', headers:{Authorization:'Bearer ' + token}, signal:AbortSignal.timeout(12000)
+    });
+    if (response.status === 429){
+      if (status) status.textContent = 'Wait two minutes before sending another test.';
+      return;
+    }
+    if (!response.ok) throw new Error();
+    if (status) status.textContent = 'Test queued. Close DayFlow and check your lock screen in the next two minutes.';
+  } catch (_) { if (status) status.textContent = 'Could not queue the test reminder. Try again when connected.'; }
+  finally { button.disabled = !pushSynced; }
 }
 async function showAlert(title, body, view, tag){
   try {
@@ -985,14 +1058,11 @@ function checkTaskReminders(now = new Date()){
   const day = ymd(now), previous = lsGet(REMINDED);
   const delivered = new Set(previous?.day === day && Array.isArray(previous.keys) ? previous.keys : []);
   const due = state.tasks.filter(task => {
-    if (task.done || !task.time || task.date !== day) return false;
-    const scheduled = parseYmd(task.date), [hour, minute] = task.time.split(':').map(Number);
-    scheduled.setHours(hour, minute);
-    const age = now - scheduled;
-    return age >= 0 && age < 60000 && !delivered.has(JSON.stringify([task.id, task.time]));
+    const scheduled = taskReminderTime(task), age = now - scheduled;
+    return age >= 0 && age < 60000 && !delivered.has(JSON.stringify([task.id, scheduled]));
   });
   if (!due.length) return;
-  for (const task of due) delivered.add(JSON.stringify([task.id, task.time]));
+  for (const task of due) delivered.add(JSON.stringify([task.id, taskReminderTime(task)]));
   lsSet(REMINDED, {day, keys:[...delivered]});
   const title = due.length === 1 ? 'Scheduled task due' : due.length + ' scheduled tasks due';
   showAlert(title, 'Open DayFlow to see your plan.', 'today', 'dayflow-tasks');
@@ -1062,7 +1132,7 @@ function setDone(t, done){
   const now = new Date().toISOString();
   t.done = done; t.completedAt = done ? now : null; t.updatedAt = now;
   if (done && t.repeat && t.repeat !== 'none'){
-    const nx = {id:newId(), title:t.title, notes:t.notes, categoryId:t.categoryId, priority:t.priority, date:nextRepeat(t.date, t.repeat), time:t.time, repeat:t.repeat, spawnedId:null, done:false, createdAt:now, updatedAt:now, completedAt:null,
+    const nx = {id:newId(), title:t.title, notes:t.notes, categoryId:t.categoryId, priority:t.priority, date:nextRepeat(t.date, t.repeat), time:t.time, reminder:t.reminder, repeat:t.repeat, spawnedId:null, done:false, createdAt:now, updatedAt:now, completedAt:null,
       subtasks:(t.subtasks || []).map(x => ({id:'s' + newId(), title:x.title, done:false}))};
     state.tasks.push(nx); t.spawnedId = nx.id; return nx;
   }
@@ -1146,7 +1216,8 @@ function viewToday(){
   if (overdue) out += '<section class="card catch"><p>' + plural(overdue, 'overdue task') + '<small>Bring ' + (overdue === 1 ? 'it' : 'them') + ' into today’s plan.</small></p><button class="btn primary" data-act="roll" data-m="today">Move to today</button></section>';
   else if (h >= 17 && p.pending) out += '<section class="card catch"><p>' + plural(p.pending, 'task') + ' left today<small>Wrap up and pick ' + (p.pending === 1 ? 'it' : 'them') + ' up tomorrow.</small></p><button class="btn primary" data-act="roll" data-m="tomorrow">Move to tomorrow</button></section>';
 
-  out += '<section class="section"><div class="section-head"><h2>Today’s priorities</h2></div><div class="card">';
+  out += '<section class="section"><div class="section-head"><h2>Today’s Top 3</h2>' +
+    (state.tasks.some(t => !t.done) ? '<button class="link" data-act="edit-top3">Edit Top 3</button>' : '') + '</div><div class="card">';
   out += pri.length ? '<div class="list">' + pri.map((t, i) => taskRow(t, {lead:'<span class="rank" aria-hidden="true">' + (i + 1) + '</span>'})).join('') + '</div>'
     : '<div class="empty">' + ic.leaf + '<h3>Nothing outstanding</h3><p>Tasks due today or earlier show up here, most important first.</p></div>';
   out += '</div></section>';
@@ -1299,7 +1370,7 @@ function viewFocus(){
     if (timer.kind === 'break') return out + '<section class="focus-card done"><div class="done-mark">' + ic.check + '</div><h2 class="what">Break over</h2><p>Ready for the next one when you are.</p><div class="row"><button class="btn go" data-act="t-clear">Start another session</button></div></section>';
     return out + '<section class="focus-card done"><div class="done-mark">' + ic.check + '</div><h2 class="what">Session complete</h2><p>' + plural(mins, 'minute') + ' of focus' + (t ? ' on “' + esc(t.title) + '”' : '') + ', added to your insights.</p><div class="row">' +
       (t && !t.done ? '<button class="btn go" data-act="t-done-task">Mark task as completed</button>' : '') +
-      '<button class="btn' + (t && !t.done ? '' : ' go') + '" data-act="t-break">Take a ' + BREAK_MIN + '-minute break</button><button class="btn" data-act="t-clear">Finish</button></div></section>';
+      '<button class="btn' + (t && !t.done ? '' : ' go') + '" data-act="t-break">Take a break</button><button class="btn" data-act="t-clear">Finish</button></div></section>';
   }
   if (timer){
     const t = timer.taskId && state.tasks.find(x => x.id === timer.taskId), ms = remainingMs(), paused = timer.status === 'paused', isBreak = timer.kind === 'break';
@@ -1401,6 +1472,30 @@ function render(){
 /* ================= sheets ================= */
 const sheet = $('#sheet'), modal = $('#modal');
 function closeSheet(){ if (sheet.open) sheet.close(); }
+function openTop3(){
+  const tasks = state.tasks.filter(task => !task.done)
+    .sort((a, b) => a.date.localeCompare(b.date) || byTime(a, b));
+  const pinned = state.prefs.top3.filter(id => tasks.some(task => task.id === id));
+  const slots = [0, 1, 2].map(index => '<label class="field"><span>Priority ' + (index + 1) + '</span>' +
+    '<select name="priority' + index + '"><option value="">Auto-fill</option>' + tasks.map(task =>
+      '<option value="' + esc(task.id) + '"' + (pinned[index] === task.id ? ' selected' : '') + '>' +
+      esc(task.title + ' · ' + fmtShort(task.date)) + '</option>').join('') + '</select></label>');
+  sheet.innerHTML = '<form id="top3Form"><div class="sheet-head"><h2>Edit Top 3</h2>' +
+    '<button type="button" class="icon-btn" data-act="close-sheet" aria-label="Close">' + ic.close + '</button></div>' +
+    '<p class="note">Pin up to three tasks in the order you want them to appear. DayFlow fills any empty spots.</p>' +
+    slots.join('') + '<p class="err" id="top3Error" role="alert" hidden>Choose each task once.</p>' +
+    '<button class="btn primary block" type="submit">Save Top 3</button></form>';
+  if (!sheet.open) sheet.showModal();
+  sheet.scrollTop = 0;
+}
+function openBreakLength(){
+  sheet.innerHTML = '<form id="breakForm"><div class="sheet-head"><h2>Take a break</h2>' +
+    '<button type="button" class="icon-btn" data-act="close-sheet" aria-label="Close">' + ic.close + '</button></div>' +
+    '<label class="field"><span>Break length in minutes</span><input name="minutes" type="number" inputmode="numeric" min="1" max="' + MAX_FOCUS_MIN +
+    '" step="1" required value="' + state.prefs.breakMin + '"></label><button class="btn primary block" type="submit">Start break</button></form>';
+  if (!sheet.open) sheet.showModal();
+  sheet.scrollTop = 0;
+}
 sheet.addEventListener('close', () => { if (ui.dirty){ ui.dirty = false; render(); } });   /* subtasks ticked in the form show up behind it */
 /* Subtasks are edited in the task form. On a task that already exists each change saves straight away. */
 function subsHtml(){
@@ -1433,6 +1528,9 @@ function openTask(id, presetDate){
     '<fieldset class="field"><legend>Priority</legend><div class="seg">' + ['high', 'medium', 'low'].map(p => '<label><input type="radio" name="pri" value="' + p + '"' + (p === d.priority ? ' checked' : '') + '><span>' + PR_LABEL[p] + '</span></label>').join('') + '</div></fieldset>' +
     '<div class="field"><span>Date</span><div class="chips">' + [['Today', td], ['Tomorrow', addDays(td, 1)], ['Next week', addDays(weekStart(td), 7)]].map(c => '<button type="button" class="chip" data-act="set-date" data-d="' + c[1] + '" aria-pressed="' + (d.date === c[1]) + '">' + c[0] + '</button>').join('') + '</div><input name="date" type="date" aria-label="Date" value="' + esc(d.date) + '"></div>' +
     '<div class="field"><span>Time <i>(optional)</i></span><div class="inline"><input name="time" type="time" aria-label="Scheduled time" value="' + esc(d.time || '') + '"><button type="button" class="btn" data-act="clear-time">No time</button></div></div>' +
+    '<label class="field"><span>Reminder</span><select name="reminder">' + ['0', '5', '15', 'off'].map(key =>
+      '<option value="' + key + '"' + (reminderChoice(d.reminder) === key ? ' selected' : '') + '>' + REMINDER_OPTIONS[key] + '</option>').join('') +
+      '</select><small class="help">A reminder needs a scheduled time.</small></label>' +
     '<label class="field"><span>Repeat</span><select name="rep">' + Object.keys(REPEATS).map(k => '<option value="' + k + '"' + (k === (d.repeat || 'none') ? ' selected' : '') + '>' + REPEATS[k] + '</option>').join('') + '</select><small class="help">When you complete a repeating task, the next one is added for you.</small></label>' +
     (t ? '<button type="button" class="btn block" data-act="toggle-in-sheet" style="margin-bottom:10px">' + (t.done ? 'Reopen task' : 'Mark as completed') + '</button>' : '') +
     '<div class="sheet-actions">' + (t ? '<button type="button" class="btn danger icon" data-act="delete-task" aria-label="Delete task">' + ic.trash + '</button>' : '') + '<button type="submit" class="btn primary">' + (t ? 'Save changes' : 'Add task') + '</button></div></form>';
@@ -1446,6 +1544,7 @@ function saveTaskForm(form){
   const typed = $('#subNew') ? $('#subNew').value.trim().slice(0, 80) : '';   /* a step typed but not yet added still counts */
   if (typed && ui.subs.length < 20) ui.subs.push({id:'s' + newId(), title:typed, done:false});
   const vals = {title:title, notes:f.notes.value.trim(), categoryId:f.cat.value, priority:f.pri.value || 'medium', date:/^\d{4}-\d{2}-\d{2}$/.test(f.date.value) ? f.date.value : today(), time:f.time.value || null, repeat:f.rep.value in REPEAT_SHORT ? f.rep.value : 'none', subtasks:ui.subs.map(x => ({id:x.id, title:x.title, done:x.done})), updatedAt:now};
+  vals.reminder = reminderChoice(f.reminder.value);
   if (id){
     const t = state.tasks.find(x => x.id === id); if (!t) return closeSheet();
     const moved = t.date !== vals.date; Object.assign(t, vals); save(); closeSheet(); render(); toast(moved ? 'Moved to ' + relLower(vals.date) : 'Changes saved');
@@ -1481,6 +1580,8 @@ function openSettings(keep){
     '<div class="set-group"><label class="field" style="margin:0"><span>Display name</span><input id="setName" type="text" maxlength="30" autocomplete="given-name" placeholder="Your first name" value="' + esc(p.name) + '"></label></div>' +
     '<div class="set-group"><h3>Appearance</h3>' + seg('set-theme', [['system', 'Match device'], ['light', 'Light'], ['dark', 'Dark']], p.theme) + '</div>' +
     '<div class="set-group"><h3><label for="defaultFocusMinutes">Default focus length (minutes)</label></h3><div class="field"><div class="inline"><input id="defaultFocusMinutes" type="number" inputmode="numeric" min="1" max="' + MAX_FOCUS_MIN + '" step="1" required value="' + p.focusMin + '"><button class="btn" data-act="set-focus">Save</button></div></div></div>' +
+    '<form id="defaultBreakForm" class="set-group"><label class="field"><span>Default break length (minutes)</span><input name="minutes" type="number" inputmode="numeric" min="1" max="' + MAX_FOCUS_MIN +
+    '" step="1" required value="' + p.breakMin + '"></label><button class="btn" type="submit">Save break length</button></form>' +
     '<div class="set-group"><h3>Chime when a session ends</h3>' + seg('set-chime', [['on', 'On'], ['off', 'Off']], p.chime ? 'on' : 'off') + '</div>' +
     notificationSettings() +
     (hosted && !standalone() ? '<div class="set-group"><h3>Install DayFlow</h3>' + (installEvt ? '<button class="btn primary block" data-act="install">Add to home screen</button>' : '<p class="note" style="margin:0">' + (isIOS ? 'In Safari, tap the Share button, then “Add to Home Screen”.' : 'Open your browser’s menu and choose “Install app” or “Add to Home screen”.') + '</p>') + '<p class="note">DayFlow then opens full screen from its own icon and works offline.</p></div>' : '') +
@@ -1611,6 +1712,7 @@ document.addEventListener('click', async e => {
   switch (a){
     case 'go': go(el.dataset.v); break;
     case 'settings': openSettings(); break;
+    case 'edit-top3': openTop3(); break;
     case 'close-sheet': closeSheet(); break;
     case 'new-task': {
       /* play the reaction first, then open the form, so the sheet does not cover it */
@@ -1664,7 +1766,7 @@ document.addEventListener('click', async e => {
     case 't-resume': resumeTimer(); break;
     case 't-reset': resetTimer(); break;
     case 't-clear': timer = null; saveTimer(); render(); break;
-    case 't-break': startTimer('break', null, BREAK_MIN); break;
+    case 't-break': openBreakLength(); break;
     case 't-done-task': { const t = timer && state.tasks.find(x => x.id === timer.taskId); if (t && !t.done){ snap(); setDone(t, true); save(); render(); toast('Task completed', true); } else render(); break; }
     case 'ob-next': if (ui.ob.step < 2) ui.ob.step++; render(); break;
     case 'ob-back': if (ui.ob.step > 0) ui.ob.step--; render(); break;
@@ -1684,6 +1786,8 @@ document.addEventListener('click', async e => {
     }
     case 'toggle-alerts': await toggleAlerts(); break;
     case 'toggle-push': await togglePushReminders(); break;
+    case 'test-push': await sendTestReminder(el); break;
+    case 'morning-off': state.prefs.morningTime = null; save(); openSettings(true); toast('Morning summary turned off'); break;
     case 'swatch': ui.newCatColor = el.dataset.c; { const keepName = $('#newCat').value; openSettings(true); $('#newCat').value = keepName; } break;
     case 'add-cat': { const inp = $('#newCat'), name = inp.value.trim().slice(0, 30);
       if (!name){ inp.focus(); toast('Type a category name first'); break; }
@@ -1702,7 +1806,41 @@ document.addEventListener('click', async e => {
       } break;
   }
 });
-document.addEventListener('submit', e => { if (e.target.id === 'taskForm'){ e.preventDefault(); saveTaskForm(e.target); } });
+document.addEventListener('submit', e => {
+  const form = e.target;
+  switch (form.id){
+    case 'taskForm': e.preventDefault(); saveTaskForm(form); break;
+    case 'top3Form': {
+      e.preventDefault();
+      const ids = [0, 1, 2].map(i => form.elements['priority' + i].value).filter(Boolean);
+      if (new Set(ids).size !== ids.length){ $('#top3Error').hidden = false; break; }
+      state.prefs.top3 = ids;
+      save(); closeSheet(); render(); toast('Top 3 saved');
+      break;
+    }
+    case 'breakForm':
+      e.preventDefault();
+      if (validFocusLength(form.elements.minutes.valueAsNumber)){
+        closeSheet(); startTimer('break', null, form.elements.minutes.valueAsNumber);
+      }
+      break;
+    case 'defaultBreakForm':
+      e.preventDefault();
+      if (validFocusLength(form.elements.minutes.valueAsNumber)){
+        state.prefs.breakMin = form.elements.minutes.valueAsNumber;
+        save(); toast('Default break length saved');
+      }
+      break;
+    case 'morningForm': {
+      e.preventDefault();
+      const time = form.elements.morningTime;
+      if (!validTime(time.value)){ time.focus(); toast('Choose a time for your morning summary'); break; }
+      state.prefs.morningTime = time.value;
+      save(); refreshPushStatus(); toast('Morning summary time saved');
+      break;
+    }
+  }
+});
 document.addEventListener('input', e => {
   const t = e.target;
   if (t.id === 'q'){ ui.q = t.value; $('#allList').innerHTML = allList(); }

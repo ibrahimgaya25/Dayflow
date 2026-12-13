@@ -7,7 +7,7 @@ const headers = { "Access-Control-Allow-Origin": origin, "Content-Type": "applic
 const reply = (data: object, status = 200) => Response.json(data, { status, headers });
 
 type Subscription = { endpoint: string; keys: { p256dh: string; auth: string } };
-type Job = { device_id: string; due_at: string; subscription: Subscription };
+type Job = { device_id: string; due_at: string; subscription: Subscription; kind: string; task_count: number | null };
 
 function readSubscription(value: unknown): Subscription | null {
   if (!value || typeof value !== "object") return null;
@@ -37,13 +37,13 @@ async function db(path: string, method: string, body?: unknown) {
 }
 
 async function dispatch(publicKey: string, privateKey: string) {
-  const jobs: Job[] = await (await db("rpc/dayflow_claim_reminders", "POST", {})).json();
-  const send = async ({ device_id, due_at, subscription }: Job) => {
+  const jobs: Job[] = await (await db("rpc/dayflow_claim_schedule", "POST", {})).json();
+  const send = async ({ device_id, due_at, subscription, kind, task_count }: Job) => {
     const valid = readSubscription(subscription);
     if (!valid) return;
-    const query = new URLSearchParams({ device_id: `eq.${device_id}`, due_at: `eq.${due_at}` });
+    const query = new URLSearchParams({ device_id: `eq.${device_id}`, due_at: `eq.${due_at}`, kind: `eq.${kind}` });
     const due = new Date(due_at).toISOString();
-    const push = webpush.generateRequestDetails(valid, JSON.stringify({ due }), {
+    const push = webpush.generateRequestDetails(valid, JSON.stringify({ due, kind, count: task_count }), {
       vapidDetails: { subject: origin + "/Dayflow/", publicKey, privateKey },
       TTL: 300,
     });
@@ -93,11 +93,15 @@ Deno.serve(async request => {
       if (request.headers.get("X-DayFlow-Cron") !== config.dayflow_cron_secret) return reply({ error: "Unauthorized" }, 401);
       return await dispatch(config.dayflow_vapid_public, config.dayflow_vapid_private);
     }
-    if (route !== "sync" || request.method !== "POST") return reply({ error: "Not found" }, 404);
+    if ((route !== "sync" && route !== "test") || request.method !== "POST") return reply({ error: "Not found" }, 404);
     const token = request.headers.get("Authorization")?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
     if (!token) return reply({ error: "Unauthorized" }, 401);
     const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
     const device = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+    if (route === "test") {
+      const queued = await (await db("rpc/dayflow_queue_test", "POST", { p_device: device })).json();
+      return queued ? reply({ queued }, 202) : reply({ error: "Enable reminders or wait two minutes before testing again." }, 429);
+    }
     const length = Number(request.headers.get("Content-Length"));
     if (length > 32768) return reply({ error: "Request too large" }, 413);
     const raw = await request.text();
@@ -106,7 +110,7 @@ Deno.serve(async request => {
     try { input = JSON.parse(raw); } catch { return reply({ error: "Invalid JSON" }, 400); }
     if (!input || typeof input !== "object") return reply({ error: "Invalid request" }, 400);
     if (input.enabled === false) {
-      await db("rpc/dayflow_sync_reminders", "POST", { p_device: device, p_subscription: null, p_due: [] });
+      await db("rpc/dayflow_sync_schedule", "POST", { p_device: device, p_subscription: null, p_due: [], p_summary: [] });
       return reply({ ok: true });
     }
     const subscription = readSubscription(input.subscription);
@@ -123,7 +127,19 @@ Deno.serve(async request => {
       if (!Number.isFinite(timestamp)) return reply({ error: "Invalid reminder time" }, 400);
       if (timestamp >= now - 600000 && timestamp <= now + 366 * 86400000) due.push(value);
     }
-    await db("rpc/dayflow_sync_reminders", "POST", { p_device: device, p_subscription: subscription, p_due: due });
+    const summary = input.summary ?? [];
+    if (!Array.isArray(summary) || summary.length > 32 || summary.some(entry =>
+      !entry || typeof entry.due !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(entry.due) ||
+      !Number.isFinite(Date.parse(entry.due)) || !Number.isInteger(entry.count) || entry.count < 0 || entry.count > 10000
+    )) return reply({ error: "Invalid summary schedule" }, 400);
+    const summaries = new Map<string, {due: string; count: number}>();
+    for (const { due, count } of summary) {
+      const at = Date.parse(due);
+      if (at >= now - 600000 && at <= now + 32 * 86400000) summaries.set(due, { due, count });
+    }
+    await db("rpc/dayflow_sync_schedule", "POST", {
+      p_device: device, p_subscription: subscription, p_due: due, p_summary: [...summaries.values()],
+    });
     return reply({ ok: true });
   } catch {
     console.error("DayFlow reminders request failed");

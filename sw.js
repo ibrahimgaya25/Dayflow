@@ -1,7 +1,7 @@
 /* Keep each installation's offline cache separate from other sites on this origin. */
 const SCOPE = self.registration.scope;
 const CACHE_PREFIX = 'dayflow-shell:' + SCOPE + ':';
-const CACHE = CACHE_PREFIX + '3';
+const CACHE = CACHE_PREFIX + '4';
 const PAGE = new URL('index.html', SCOPE).href;
 const ASSETS = new Set(
   ['manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png']
@@ -60,12 +60,21 @@ self.addEventListener('fetch', event => {
 });
 
 self.addEventListener('push', event => {
-  let due;
-  try { due = event.data?.json()?.due; } catch (_) { /* A generic reminder still works. */ }
-  event.waitUntil(self.registration.showNotification('A DayFlow task is due', {
-    body:'Open DayFlow to see your plan.',
+  let payload;
+  try { payload = event.data?.json(); } catch (_) { /* A generic reminder still works. */ }
+  const kind = payload?.kind, due = payload?.due;
+  let title = 'A DayFlow task is due', body = 'Open DayFlow to see your plan.';
+  if (kind === 'test'){
+    title = 'DayFlow test reminder';
+    body = 'Your phone received a DayFlow push notification.';
+  } else if (kind === 'summary' && Number.isInteger(payload.count) && payload.count >= 0){
+    title = 'Your DayFlow morning summary';
+    body = 'You have ' + payload.count + (payload.count === 1 ? ' task' : ' tasks') + ' planned today.';
+  }
+  event.waitUntil(self.registration.showNotification(title, {
+    body,
     icon:new URL('icon-192.png', SCOPE).href,
-    tag:typeof due === 'string' ? 'dayflow-due-' + due : 'dayflow-task',
+    tag:typeof due === 'string' ? 'dayflow-' + (kind || 'task') + '-' + due : 'dayflow-task',
     data:{view:'today'},
   }));
 });
