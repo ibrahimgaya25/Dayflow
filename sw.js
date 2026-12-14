@@ -1,7 +1,7 @@
 /* Keep each installation's offline cache separate from other sites on this origin. */
 const SCOPE = self.registration.scope;
 const CACHE_PREFIX = 'dayflow-shell:' + SCOPE + ':';
-const CACHE = CACHE_PREFIX + '4';
+const CACHE = CACHE_PREFIX + '5';
 const PAGE = new URL('index.html', SCOPE).href;
 const ASSETS = new Set(
   ['manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png']

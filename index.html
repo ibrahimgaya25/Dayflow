@@ -630,7 +630,7 @@ function validateData(o){
     if (typeof t.title !== 'string' || !t.title.trim()) return fail(n + ' has no title.');
     if (typeof t.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(t.date) || isNaN(parseYmd(t.date))) return fail('“' + t.title + '” has an invalid date.');
     if (t.time != null && t.time !== '' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(t.time)) return fail('“' + t.title + '” has an invalid time.');
-    if (!(t.priority in PR)) return fail('“' + t.title + '” has an invalid priority.');
+    if (!Object.hasOwn(PR, t.priority)) return fail('“' + t.title + '” has an invalid priority.');
     seen.add(t.id);
     const now = new Date().toISOString();
     d.tasks.push({id:t.id, title:t.title.trim().slice(0, 120), notes:typeof t.notes === 'string' ? t.notes.slice(0, 600) : '',
@@ -638,7 +638,7 @@ function validateData(o){
       reminder:reminderChoice(t.reminder),
       done:!!t.done, createdAt:typeof t.createdAt === 'string' ? t.createdAt : now, updatedAt:typeof t.updatedAt === 'string' ? t.updatedAt : now,
       completedAt: t.done ? (typeof t.completedAt === 'string' ? t.completedAt : now) : null,
-      repeat: t.repeat in REPEAT_SHORT ? t.repeat : 'none', spawnedId: typeof t.spawnedId === 'string' ? t.spawnedId : null,
+      repeat: Object.hasOwn(REPEAT_SHORT, t.repeat) ? t.repeat : 'none', spawnedId: typeof t.spawnedId === 'string' ? t.spawnedId : null,
       subtasks: (Array.isArray(t.subtasks) ? t.subtasks : []).filter(x => x && typeof x.title === 'string' && x.title.trim()).slice(0, 20)
         .map((x, k) => ({id:typeof x.id === 'string' && x.id ? x.id : 's' + i + '_' + k, title:x.title.trim().slice(0, 80), done:!!x.done}))});
   }
@@ -679,21 +679,44 @@ function validateData(o){
    viewer's account so the data survives a cleared browser. Everything goes through
    the two functions below, which is the seam a real backend would replace. */
 const LS = 'dayflow.v1', LST = 'dayflow.timer';
+const ACCOUNT_SESSION = 'dayflow.account-session';
+const ACCOUNT_URL = 'https://sbcksexbtqkvhrrmggym.supabase.co';
+const ACCOUNT_KEY = 'sb_publishable_3IWhdwwE_uScH_Wpbz4hMw_lRSG8nSI';
 const lsGet = k => { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } };
 const lsDel = k => { try { localStorage.removeItem(k); } catch (e) {} };
 
-let state = (function(){ const r = validateData(lsGet(LS)); return r.ok ? r.data : defaults(); })();
+const accountCacheKey = user => LS + '.account.' + user;
+const accountTimerKey = user => LST + '.account.' + user;
+const account = {session:lsGet(ACCOUNT_SESSION), busy:false, syncing:false, timer:0, message:''};
+const accountUser = () => account.session?.user?.id;
+const safeState = data => { const result = validateData(data); return result.ok ? result.data : defaults(); };
+const dataKey = () => accountUser() ? accountCacheKey(accountUser()) : LS;
+const timerKey = () => accountUser() ? accountTimerKey(accountUser()) : LST;
+let state = safeState(accountUser() ? lsGet(dataKey())?.data : lsGet(LS));
+let savedAccountState = structuredClone(state);
 const freshAtLoad = !state.prefs.onboarded && !state.tasks.length;
 const cloud = {ref:null, dirty:false, writing:false, blocked:false, tries:0, on:false, t:0};
 
 function save(){
   checkBadges();
   state.rev = Date.now();
-  lsSet(LS, state);
-  queuePushSync();
+  if (accountUser()) {
+    const cached = lsGet(dataKey());
+    if (lsGet(ACCOUNT_SESSION)?.user?.id !== accountUser()) return;
+    if (cached?.data) state = mergeAccountState(savedAccountState, safeState(state), safeState(cached.data));
+    if (!lsSet(dataKey(), {data:state, base:cached?.base ?? null, known:cached?.known ?? false})) {
+      setAccountStatus('Device storage is full. Keep DayFlow open and try Sync now.');
+    }
+    savedAccountState = structuredClone(state);
+    scheduleAccountSync(900);
+  } else {
+    lsSet(LS, state);
+  }
+  syncDeviceReminders();
   if (cloud.ref && !cloud.blocked){ cloud.dirty = true; cloud.tries = 0; clearTimeout(cloud.t); cloud.t = setTimeout(flush, 900); }
 }
+function syncDeviceReminders(){ queuePushSync(); }
 async function flush(){
   if (cloud.writing || !cloud.dirty || !cloud.ref || cloud.blocked) return;
   cloud.writing = true; cloud.dirty = false;
@@ -734,6 +757,282 @@ async function initCloud(){
     }
     if (state.rev > 0){ cloud.dirty = true; flush(); }
   } catch (e) { /* stay on this device */ }
+}
+
+
+/* Account snapshots keep the existing export format. A three-way merge keeps edits
+   to different records and uses the local change when both devices edit one record. */
+function sameValue(a, b){
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && sameValue(a[key], b[key]));
+}
+function mergeRecords(base, local, remote, key){
+  const before = new Map(base.map(item => [key(item), item]));
+  const merged = new Map(remote.map(item => [key(item), item]));
+  const after = new Map(local.map(item => [key(item), item]));
+  for (const id of before.keys()) if (!after.has(id)) merged.delete(id);
+  for (const [id, item] of after) if (!sameValue(item, before.get(id))) merged.set(id, item);
+  return [...merged.values()];
+}
+function mergeFields(base, local, remote){
+  const merged = {...remote};
+  for (const key of Object.keys(base)) if (!Object.hasOwn(local, key)) delete merged[key];
+  for (const key of Object.keys(local)) if (!sameValue(local[key], base[key])) merged[key] = local[key];
+  return merged;
+}
+function mergeAccountState(base, local, remote){
+  const merged = {...remote, rev:Math.max(local.rev, remote.rev)};
+  for (const key of ['categories', 'tasks', 'sessions', 'tips']) {
+    merged[key] = mergeRecords(base[key], local[key], remote[key], item => item.id);
+  }
+  merged.prefs = mergeFields(base.prefs, local.prefs, remote.prefs);
+  merged.badges = mergeFields(base.badges || {}, local.badges || {}, remote.badges || {});
+  return safeState(merged);
+}
+function sameAccountData(a, b){
+  return sameValue(a && {...a, rev:0}, b && {...b, rev:0});
+}
+function setAccountStatus(message){
+  account.message = message;
+  const status = $('#accountStatus');
+  if (status) status.textContent = message;
+}
+async function accountRequest(path, {method = 'GET', token, body, prefer} = {}){
+  const headers = {apikey:ACCOUNT_KEY};
+  if (token) headers.Authorization = 'Bearer ' + token;
+  if (prefer) headers.Prefer = prefer;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const response = await fetch(ACCOUNT_URL + path, {method, headers, cache:'no-store',
+    body:body === undefined ? undefined : JSON.stringify(body), signal:AbortSignal.timeout(12000)});
+  const result = await response.json().catch(() => null);
+  if (!response.ok) throw Object.assign(new Error('Account request failed'), {status:response.status, code:result?.error_code || result?.code});
+  return result;
+}
+function storeAccountSession(result){
+  if (!result?.user?.id || !result.access_token || !result.refresh_token) throw new Error('Invalid session');
+  const session = {user:{id:result.user.id, email:result.user.email}, access_token:result.access_token,
+    refresh_token:result.refresh_token, expires_at:Math.floor(Date.now() / 1000) + result.expires_in};
+  if (!lsSet(ACCOUNT_SESSION, session)) throw new Error('Cannot save session');
+  account.session = session;
+}
+async function accountToken(user){
+  const stored = lsGet(ACCOUNT_SESSION);
+  if (stored?.user?.id !== user) throw new Error('Account changed');
+  account.session = stored;
+  if (stored.expires_at > Date.now() / 1000 + 60) return stored.access_token;
+  const result = await accountRequest('/auth/v1/token?grant_type=refresh_token', {method:'POST', body:{refresh_token:stored.refresh_token}});
+  if (lsGet(ACCOUNT_SESSION)?.user?.id !== user) throw new Error('Account changed');
+  storeAccountSession(result);
+  return account.session.access_token;
+}
+const accountPath = user => '/rest/v1/dayflow_account_state?user_id=eq.' + encodeURIComponent(user);
+async function readAccount(user, token){
+  const [row] = await accountRequest(accountPath(user) + '&select=data,version', {token});
+  if (!row) return null;
+  const result = validateData(row.data);
+  if (!result.ok) throw new Error('Unrecognized account data');
+  return {data:result.data, version:row.version};
+}
+function refreshAccountView(){
+  render();
+  syncDeviceReminders();
+}
+function applyAccountState(data){
+  const changed = !sameAccountData(state, data);
+  state = data;
+  savedAccountState = structuredClone(data);
+  if (changed) refreshAccountView();
+}
+function scheduleAccountSync(delay){
+  if (!accountUser()) return;
+  clearTimeout(account.timer);
+  account.timer = setTimeout(syncAccount, delay);
+}
+async function syncAccount(){
+  const user = accountUser();
+  if (!user || account.busy || account.syncing || (sheet.open && !$('#accountStatus')) || modal.open) return;
+  account.syncing = true;
+  setAccountStatus('Syncing…');
+  const run = async () => {
+    const token = await accountToken(user);
+    const remote = await readAccount(user, token);
+    if (lsGet(ACCOUNT_SESSION)?.user?.id !== user) return;
+    const cached = lsGet(accountCacheKey(user));
+    const local = cached?.data ? mergeAccountState(savedAccountState, state, safeState(cached.data)) : structuredClone(state);
+    let data = local;
+    if (remote && (!cached?.known || cached.base?.version !== remote.version)) {
+      data = mergeAccountState(cached?.base?.data || defaults(), local, remote.data);
+    }
+    let base = remote;
+    if (!remote || !sameAccountData(data, remote.data)) {
+      const write = {user_id:user, data, version:(remote?.version || 0) + 1};
+      const endpoint = '/rest/v1/dayflow_account_state';
+      const rows = remote
+        ? await accountRequest(accountPath(user) + '&version=eq.' + remote.version,
+          {method:'PATCH', token, body:{data, version:write.version}, prefer:'return=representation'})
+        : await accountRequest(endpoint + '?on_conflict=user_id',
+          {method:'POST', token, body:write, prefer:'resolution=ignore-duplicates,return=representation'});
+      if (!rows?.length) return scheduleAccountSync(500);
+      base = {data, version:write.version};
+    }
+    if (lsGet(ACCOUNT_SESSION)?.user?.id !== user) return;
+    // Include edits made while the save was in flight, including another local tab.
+    const newest = lsGet(accountCacheKey(user))?.data;
+    const pending = newest ? mergeAccountState(savedAccountState, state, safeState(newest)) : state;
+    const next = mergeAccountState(local, pending, data);
+    const nextCache = {data:next, base, known:true};
+    if (!sameValue(nextCache, lsGet(accountCacheKey(user))) && !lsSet(accountCacheKey(user), nextCache)) {
+      throw new Error('Cannot save account data');
+    }
+    applyAccountState(next);
+    setAccountStatus('Up to date on this device.');
+    if (!sameAccountData(next, data)) scheduleAccountSync(500);
+  };
+  try {
+    if (navigator.locks) await navigator.locks.request(ACCOUNT_SESSION, run);
+    else await run();
+  } catch (error) {
+    if (accountUser() === user) setAccountStatus(error.status === 400 || error.status === 401 ?
+      'Session expired. Sign out and sign in again to sync pending changes.' : 'Sync paused. Your changes are saved on this device.');
+  } finally {
+    account.syncing = false;
+  }
+}
+function accountSettings(){
+  if (window.claude) return '';
+  const session = account.session;
+  const button = (label, action, style = '') => '<button class="btn ' + style + '" type="button" data-act="' + action + '"' + (account.busy ? ' disabled' : '') + '>' + label + '</button>';
+  const status = '<p class="note" id="accountStatus" role="status">' + esc(account.message) + '</p>';
+  if (session) return '<p class="note">Signed in as <strong>' + esc(session.user.email) + '</strong></p>' +
+    '<div class="sheet-actions">' + button('Sync now', 'account-sync') + button('Sign out', 'account-out') + '</div>' + status;
+  return '<p class="note">Use the same Google account on iPhone, Android and the web to sync your planner and focus history.</p>' +
+    button('Continue with Google', 'account-google', 'primary block') + status;
+}
+function paintAccountSettings(){
+  const area = $('#accountSettings');
+  if (area) area.innerHTML = accountSettings();
+}
+function openAccountSettings(){
+  sheet.innerHTML = '<div class="sheet-head"><h2>Account &amp; sync</h2><button class="icon-btn" data-act="close-sheet" aria-label="Close account settings">' + ic.close + '</button></div><div class="set-group" id="accountSettings">' + accountSettings() + '</div>';
+  if (!sheet.open) sheet.showModal();
+  sheet.scrollTop = 0;
+  scheduleAccountSync(0);
+}
+const GOOGLE_PENDING = 'dayflow.google-pending';
+const ANDROID_CALLBACK = 'com.dayflow.android://oauth/callback';
+const androidAccount = () => window.AndroidDayFlow;
+const base64url = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+async function startGoogleSignIn(){
+  if (account.busy || accountUser()) return;
+  account.busy = true;
+  setAccountStatus('Opening Google…');
+  paintAccountSettings();
+  try {
+    const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
+    const challenge = base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
+    const pending = {verifier, started:Date.now(), hash:location.hash};
+    if (!lsSet(GOOGLE_PENDING, pending)) throw new Error('Cannot save sign-in request');
+    const redirect = androidAccount() ? ANDROID_CALLBACK : location.origin + location.pathname;
+    const authorize = new URL('/auth/v1/authorize', ACCOUNT_URL);
+    authorize.search = new URLSearchParams({provider:'google', redirect_to:redirect,
+      code_challenge:challenge, code_challenge_method:'s256', prompt:'select_account'});
+    if (androidAccount()) {
+      if (!androidAccount().openGoogleSignIn(authorize.href)) throw new Error('No browser available');
+      setAccountStatus('Finish signing in with Google in your browser.');
+    } else {
+      location.assign(authorize.href);
+    }
+  } catch (_) {
+    lsDel(GOOGLE_PENDING);
+    setAccountStatus('Could not open Google sign-in. Please try again.');
+  } finally {
+    account.busy = false;
+    paintAccountSettings();
+  }
+}
+async function finishGoogleSignIn(code, error, pending){
+  if (account.busy || accountUser() || !pending) return;
+  account.busy = true;
+  lsDel(GOOGLE_PENDING);
+  account.message = 'Connecting to your account…';
+  openAccountSettings();
+  try {
+    if (!code || error || Date.now() - pending.started > 600000) throw new Error('Sign-in expired');
+    const session = await accountRequest('/auth/v1/token?grant_type=pkce',
+      {method:'POST', body:{auth_code:code, code_verifier:pending.verifier}});
+    const user = session.user.id;
+    const existing = lsGet(accountCacheKey(user));
+    let data = existing?.data ? safeState(existing.data) : defaults();
+    const copy = !existing && state.rev > 0 && await confirmBox({
+      title:'Copy data from this device?',
+      body:'Add the tasks, focus history and settings on this device to your account. Your current device copy stays available after sign-out.',
+      ok:'Copy to account', cancel:'Use account only'
+    });
+    if (copy) data = structuredClone(state);
+    if (!lsSet(accountCacheKey(user), {data, base:existing?.base ?? null, known:existing?.known ?? false})) throw new Error('Cannot save account data');
+    storeAccountSession(session);
+    switchAccountView(data);
+  } catch (_) {
+    setAccountStatus('Google sign-in could not finish. Try again from DayFlow.');
+  } finally {
+    account.busy = false;
+    paintAccountSettings();
+    scheduleAccountSync(0);
+  }
+}
+function resumeGoogleSignIn(){
+  if (androidAccount() || window.claude) return;
+  const url = new URL(location.href);
+  const hash = new URLSearchParams(url.hash.slice(1));
+  const code = url.searchParams.get('code');
+  const error = url.searchParams.get('error') || hash.get('error');
+  if (!code && !error) return;
+  const pending = lsGet(GOOGLE_PENDING);
+  for (const key of ['code', 'error', 'error_code', 'error_description', 'sb_flow_id']) url.searchParams.delete(key);
+  if (hash.has('error')) url.hash = '';
+  if (pending?.hash && /^#(today|planner|focus|insights)$/.test(pending.hash)) url.hash = pending.hash;
+  history.replaceState(null, '', url);
+  finishGoogleSignIn(code, error, pending);
+}
+window.dayflowGoogleCallback = (code, error) => {
+  if (androidAccount()) finishGoogleSignIn(code, error, lsGet(GOOGLE_PENDING));
+};
+function switchAccountView(data){
+  timer = lsGet(timerKey());
+  keepAwake(false);
+  undoSnap = null;
+  Object.assign(ui, {date:today(), q:'', fStatus:'all', fCat:'all', focusTask:null, focusMin:null, tipI:0, ob:{step:0, name:'', interests:[]}});
+  state = data;
+  savedAccountState = structuredClone(data);
+  refreshAccountView();
+  if (timer?.status === 'running') ensureTick();
+  paintAccountSettings();
+}
+async function signOutAccount(){
+  const user = accountUser();
+  if (!user || account.busy) return;
+  if (account.syncing && !navigator.locks) return setAccountStatus('Sync is running. Try signing out in a moment.');
+  account.busy = true;
+  clearTimeout(account.timer);
+  const end = async () => {
+    try {
+      const token = await accountToken(user);
+      await accountRequest('/auth/v1/logout?scope=local', {method:'POST', token});
+    } catch (_) { /* A user can also sign out while offline. */ }
+    lsDel(ACCOUNT_SESSION);
+    account.session = null;
+    account.message = '';
+    switchAccountView(safeState(lsGet(LS)));
+  };
+  try {
+    if (navigator.locks) await navigator.locks.request(ACCOUNT_SESSION, end);
+    else await end();
+  } finally {
+    account.busy = false;
+    paintAccountSettings();
+  }
 }
 
 /* ================= selectors ================= */
@@ -1002,7 +1301,7 @@ function pushSettings(){
     (Number.isFinite(last) ? ' Last synced ' + new Date(last).toLocaleString() + '.' : '') :
     mode === 'off' ? 'Waiting to remove saved reminders.' : 'Get task reminders even when DayFlow is closed.';
   return '<div id="setPushReminders"><p class="note" id="pushStatus" role="status">' + esc(status) + '</p>' +
-    '<p class="note">DayFlow sends reminder times, summary counts and your push subscription. Task titles and notes stay on this device.</p>' +
+    '<p class="note">This reminder service receives reminder times, summary counts and your push subscription.</p>' +
     '<button class="btn block" data-act="toggle-push">' + label + '</button>' +
     (mode === 'on' ? '<button class="btn block" data-act="test-push"' + (pushSynced ? '' : ' disabled') + '>Send test reminder</button><p class="note" id="testPushStatus" role="status"></p>' +
       '<form id="morningForm"><label class="field"><span>Morning summary time</span><input name="morningTime" type="time" value="' + esc(state.prefs.morningTime) + '"></label>' +
@@ -1185,11 +1484,11 @@ function taskRow(t, o){
   bits.push('<span class="pri ' + t.priority + '">' + PR_LABEL[t.priority] + '</span>');
   if (t.subtasks && t.subtasks.length){ const n = t.subtasks.filter(x => x.done).length; bits.push('<span class="steps' + (n === t.subtasks.length ? ' all' : '') + '" aria-label="' + n + ' of ' + t.subtasks.length + ' subtasks done">' + ic.list + n + '/' + t.subtasks.length + '</span>'); }
   if (REPEAT_SHORT[t.repeat]) bits.push('<span class="rep">' + ic.repeat + REPEAT_SHORT[t.repeat] + '</span>');
-  return '<div class="sw" data-id="' + t.id + '"' + (t.done ? ' data-done="1"' : '') + '><div class="sw-a go" aria-hidden="true"><span>' + ic.check + (t.done ? 'Reopen' : 'Done') + '</span></div>' +
+  return '<div class="sw" data-id="' + esc(t.id) + '"' + (t.done ? ' data-done="1"' : '') + '><div class="sw-a go" aria-hidden="true"><span>' + ic.check + (t.done ? 'Reopen' : 'Done') + '</span></div>' +
     '<div class="sw-a mv" aria-hidden="true"><span>' + (t.date <= td ? 'Tomorrow' : 'Next day') + '</span></div>' +
     '<div class="task' + (t.done ? ' is-done' : '') + '">' + (o.lead || '') +
-    '<button class="check' + (ui.pop === t.id ? ' pop' : '') + '" role="checkbox" aria-checked="' + t.done + '" data-act="toggle" data-id="' + t.id + '" aria-label="' + (t.done ? 'Reopen' : 'Complete') + ' “' + esc(t.title) + '”">' + ic.check + '</button>' +
-    '<button class="task-body" data-act="edit" data-id="' + t.id + '"><span class="task-title">' + esc(t.title) + '</span><span class="meta">' + bits.join('') + '</span></button></div></div>';
+    '<button class="check' + (ui.pop === t.id ? ' pop' : '') + '" role="checkbox" aria-checked="' + t.done + '" data-act="toggle" data-id="' + esc(t.id) + '" aria-label="' + (t.done ? 'Reopen' : 'Complete') + ' “' + esc(t.title) + '”">' + ic.check + '</button>' +
+    '<button class="task-body" data-act="edit" data-id="' + esc(t.id) + '"><span class="task-title">' + esc(t.title) + '</span><span class="meta">' + bits.join('') + '</span></button></div></div>';
 }
 function topBar(){
   const n = state.prefs.name.trim();
@@ -1286,9 +1585,9 @@ function allList(){
 }
 
 /* ---------- focus ---------- */
-let timer = lsGet(LST), tickT = 0;
+let timer = lsGet(timerKey()), tickT = 0;
 if (timer && (!timer.plannedSec || !['running', 'paused', 'done'].includes(timer.status))) timer = null;
-const saveTimer = () => timer ? lsSet(LST, timer) : lsDel(LST);
+const saveTimer = () => timer ? lsSet(timerKey(), timer) : lsDel(timerKey());
 const remainingMs = () => !timer ? 0 : timer.status === 'running' ? Math.max(0, timer.endAt - Date.now()) : timer.status === 'paused' ? timer.remainingMs : 0;
 const clockText = ms => { const s = Math.ceil(ms / 1000); return pad(Math.floor(s / 60)) + ':' + pad(s % 60); };
 function recordSession(completed, actualSec, endMs){
@@ -1423,7 +1722,8 @@ function viewOnboarding(){
     '<div><span>' + ic.list + '</span>Create tasks</div><div><span>' + ic.cal + '</span>Organise your schedule</div><div><span>' + ic.timer + '</span>Focus on one activity at a time</div><div><span>' + ic.chart + '</span>Track your progress</div></div>';
   return '<div class="ob"><div class="ob-top"><div class="steps" role="img" aria-label="Step ' + (o.step + 1) + ' of 3">' + [0, 1, 2].map(i => '<i class="' + (i <= o.step ? 'on' : '') + '"></i>').join('') + '</div><button class="link" data-act="ob-skip">Skip</button></div>' +
     '<div class="ob-body">' + body + '</div><div class="sheet-actions">' + (o.step ? '<button class="btn ghost" data-act="ob-back" style="flex:none">Back</button>' : '') +
-    '<button class="btn primary" data-act="' + (last ? 'ob-done' : 'ob-next') + '">' + (last ? 'Get started' : 'Continue') + '</button></div></div>';
+    '<button class="btn primary" data-act="' + (last ? 'ob-done' : 'ob-next') + '">' + (last ? 'Get started' : 'Continue') + '</button></div>' +
+    (!o.step && !window.claude ? '<button class="btn block" data-act="open-account">' + (accountUser() ? 'Account &amp; sync' : 'Sign in to sync') + '</button>' : '') + '</div>';
 }
 function finishOnboarding(skipped){
   if (!skipped){ state.prefs.name = ui.ob.name.trim().slice(0, 30); state.prefs.interests = ui.ob.interests.slice(); }
@@ -1520,7 +1820,7 @@ function openTask(id, presetDate){
   ui.subs = (t && t.subtasks ? t.subtasks : []).map(x => ({id:x.id, title:x.title, done:!!x.done}));
   const d = t || {title:'', notes:'', categoryId:cat(defaultCat()).id, priority:'medium', date:presetDate || (route() === 'planner' && ui.mode === 'day' ? ui.date : today()), time:'', repeat:'none'};
   const td = today();
-  sheet.innerHTML = '<form id="taskForm" novalidate data-id="' + (t ? t.id : '') + '"><div class="sheet-head"><h2>' + (t ? 'Edit task' : 'New task') + '</h2><button type="button" class="icon-btn" data-act="close-sheet" aria-label="Close">' + ic.close + '</button></div>' +
+  sheet.innerHTML = '<form id="taskForm" novalidate data-id="' + (t ? esc(t.id) : '') + '"><div class="sheet-head"><h2>' + (t ? 'Edit task' : 'New task') + '</h2><button type="button" class="icon-btn" data-act="close-sheet" aria-label="Close">' + ic.close + '</button></div>' +
     '<label class="field" id="titleField"><span>Title</span><input name="title" type="text" maxlength="120" placeholder="What needs doing?" autocomplete="off" enterkeyhint="done" value="' + esc(d.title) + '"><em class="err" id="titleErr" hidden>Give the task a title before saving.</em></label>' +
     '<label class="field"><span>Notes <i>(optional)</i></span><textarea name="notes" rows="2" maxlength="600">' + esc(d.notes) + '</textarea></label>' +
     '<div class="field"><span>Subtasks <i>(optional)</i></span><div id="subList">' + subsHtml() + '</div><div class="inline"><input id="subNew" type="text" maxlength="80" placeholder="Add a smaller step" aria-label="New subtask" autocomplete="off" enterkeyhint="done"><button type="button" class="btn" data-act="sub-add">Add</button></div></div>' +
@@ -1565,7 +1865,7 @@ function confirmBox(o){
 function openFocusPicker(){
   const td = today(), list = state.tasks.filter(t => !t.done && t.date <= td).sort((a, b) => PR[a.priority] - PR[b.priority] || a.date.localeCompare(b.date) || byTime(a, b));
   const later = state.tasks.filter(t => !t.done && t.date > td).sort((a, b) => a.date.localeCompare(b.date) || byTime(a, b)).slice(0, 10);
-  const row = t => '<button data-act="choose-focus" data-id="' + t.id + '"><span>' + esc(t.title) + '<small>' + esc(relDay(t.date)) + (t.time ? ', ' + fmtTime(t.time) : '') + ', ' + PR_LABEL[t.priority].toLowerCase() + ' priority</small></span></button>';
+  const row = t => '<button data-act="choose-focus" data-id="' + esc(t.id) + '"><span>' + esc(t.title) + '<small>' + esc(relDay(t.date)) + (t.time ? ', ' + fmtTime(t.time) : '') + ', ' + PR_LABEL[t.priority].toLowerCase() + ' priority</small></span></button>';
   sheet.innerHTML = '<div class="sheet-head"><h2>Choose a task</h2><button class="icon-btn" data-act="close-sheet" aria-label="Close">' + ic.close + '</button></div><div class="pick-list">' +
     '<button data-act="choose-focus" data-id=""><span>General focus<small>A session that is not tied to a task</small></span></button>' + list.map(row).join('') + later.map(row).join('') + '</div>' +
     (list.length || later.length ? '' : '<p class="note">You have no open tasks. Add one from Today or the Planner to focus on it.</p>');
@@ -1577,6 +1877,7 @@ function openSettings(keep){
   const p = state.prefs, y = sheet.scrollTop;
   const seg = (act, opts, cur) => '<div class="seg" role="group">' + opts.map(o => '<button data-act="' + act + '" data-v="' + o[0] + '" aria-pressed="' + (String(o[0]) === String(cur)) + '">' + o[1] + '</button>').join('') + '</div>';
   sheet.innerHTML = '<div class="sheet-head"><h2>Settings</h2><button class="icon-btn" data-act="close-sheet" aria-label="Close">' + ic.close + '</button></div>' +
+    (!window.claude ? '<div class="set-group"><h3>Account &amp; sync</h3><button class="btn block" data-act="open-account">' + (accountUser() ? 'Manage account' : 'Sign in to sync') + '</button></div>' : '') +
     '<div class="set-group"><label class="field" style="margin:0"><span>Display name</span><input id="setName" type="text" maxlength="30" autocomplete="given-name" placeholder="Your first name" value="' + esc(p.name) + '"></label></div>' +
     '<div class="set-group"><h3>Appearance</h3>' + seg('set-theme', [['system', 'Match device'], ['light', 'Light'], ['dark', 'Dark']], p.theme) + '</div>' +
     '<div class="set-group"><h3><label for="defaultFocusMinutes">Default focus length (minutes)</label></h3><div class="field"><div class="inline"><input id="defaultFocusMinutes" type="number" inputmode="numeric" min="1" max="' + MAX_FOCUS_MIN + '" step="1" required value="' + p.focusMin + '"><button class="btn" data-act="set-focus">Save</button></div></div></div>' +
@@ -1591,7 +1892,7 @@ function openSettings(keep){
       '<div class="newcat"><input id="newCat" type="text" maxlength="30" placeholder="New category name" aria-label="New category name"><button class="btn primary" data-act="add-cat">Add</button></div>' +
       '<div class="swatches" role="group" aria-label="Category colour">' + SWATCHES.map(s => '<button data-act="swatch" data-c="' + s + '" style="--c:' + s + '" aria-pressed="' + (ui.newCatColor === s) + '" aria-label="Colour ' + s + '"></button>').join('') + '</div></div>' +
     '<div class="set-group"><h3>Your data</h3><div class="stack"><button class="btn" data-act="export">Export data</button><button class="btn" data-act="import">Import data</button><button class="btn danger" data-act="reset">Reset DayFlow</button></div>' +
-      '<p class="note">' + (cloud.on ? 'Your tasks are saved privately to your Claude account and on this device.' : 'Your tasks are saved in this browser, on this device only.') + ' Export a copy to keep a backup.</p></div>';
+      '<p class="note">' + (accountUser() ? 'Your signed-in data is saved on this device and syncs when online.' : cloud.on ? 'Your tasks are saved privately to your Claude account and on this device.' : 'Your tasks are saved on this device.') + ' Export a copy to keep a backup.</p></div>';
   if (!sheet.open) sheet.showModal();
   sheet.scrollTop = keep ? y : 0;
 }
@@ -1712,6 +2013,10 @@ document.addEventListener('click', async e => {
   switch (a){
     case 'go': go(el.dataset.v); break;
     case 'settings': openSettings(); break;
+    case 'open-account': openAccountSettings(); break;
+    case 'account-google': await startGoogleSignIn(); break;
+    case 'account-sync': await syncAccount(); break;
+    case 'account-out': await signOutAccount(); break;
     case 'edit-top3': openTop3(); break;
     case 'close-sheet': closeSheet(); break;
     case 'new-task': {
@@ -1914,6 +2219,17 @@ updateReminderTimer();
 document.addEventListener('visibilitychange', () => { if (!document.hidden) checkTaskReminders(); });
 window.addEventListener('storage', event => { if (event.key === ALERTS || event.key === null) updateReminderTimer(); });
 initCloud();
+resumeGoogleSignIn();
+sheet.addEventListener('close', () => scheduleAccountSync(0));
+modal.addEventListener('close', () => scheduleAccountSync(0));
+scheduleAccountSync(0);
+window.addEventListener('online', () => scheduleAccountSync(0));
+window.addEventListener('storage', event => {
+  if (event.key === ACCOUNT_SESSION && accountUser() !== lsGet(ACCOUNT_SESSION)?.user?.id) location.reload();
+  if (event.key === dataKey() && accountUser()) scheduleAccountSync(400);
+});
+document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleAccountSync(0); });
+setInterval(() => { if (!document.hidden && accountUser()) syncAccount(); }, 30000);
 window.addEventListener('load', async () => { await preparePush(); queuePushSync(); });
 window.addEventListener('online', () => { preparePush(); queuePushSync(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) queuePushSync(); });
